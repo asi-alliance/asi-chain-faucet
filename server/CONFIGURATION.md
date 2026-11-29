@@ -34,8 +34,9 @@ Unavailable, malformed, negative, or inexact balance responses do not enable cla
 Balance reads retain the system-vault exploratory query and the configured
 `EXPLORATORY_RETRY_BUDGET_SEC` for observer capacity refusals.
 
-The backend uses [asi-alliance/asi-chain-client, branch `rust-dev`](https://github.com/asi-alliance/asi-chain-client/tree/rust-dev)
-at the revision in [Cargo.toml](Cargo.toml). Cargo fetches the client automatically.
+The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
+at the revision in [Cargo.toml](Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+Cargo fetches the client automatically.
 [Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
 Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
 The validator and observer must support the uint256 monetary wire protocol.
