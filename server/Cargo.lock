@@ -2198,7 +2198,7 @@ dependencies = [
 [[package]]
 name = "node_cli"
 version = "0.3.1"
-source = "git+https://github.com/F1R3FLY-io/rust-client.git?rev=2ab2199bba78da19c0a095b6ba1e5c5f5cad0829#2ab2199bba78da19c0a095b6ba1e5c5f5cad0829"
+source = "git+https://github.com/F1R3FLY-io/rust-client.git?rev=572b90a975002eece75e9fddd2d4dad766f2bb3a#572b90a975002eece75e9fddd2d4dad766f2bb3a"
 dependencies = [
  "blake2",
  "bs58",
