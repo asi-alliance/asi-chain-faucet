@@ -812,7 +812,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -830,7 +830,7 @@ dependencies = [
  "openssl",
  "p256",
  "pem",
- "pkcs8 0.11.0",
+ "pkcs8",
  "prost",
  "rand 0.9.5",
  "rand_core 0.6.4",
@@ -896,14 +896,14 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
- "digest 0.10.7",
+ "digest 0.11.3",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -1040,25 +1040,22 @@ dependencies = [
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
+ "signature 3.0.0",
 ]
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "rand_core 0.6.4",
- "serde",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "zeroize",
 ]
@@ -1083,7 +1080,7 @@ dependencies = [
  "group",
  "hybrid-array",
  "pem-rfc7468",
- "pkcs8 0.11.0",
+ "pkcs8",
  "rand_core 0.10.1",
  "sec1",
  "subtle",
@@ -1172,9 +1169,9 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -2123,7 +2120,7 @@ dependencies = [
 [[package]]
 name = "models"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "crypto",
  "hex",
@@ -2198,7 +2195,7 @@ dependencies = [
 [[package]]
 name = "node_cli"
 version = "0.3.1"
-source = "git+https://github.com/asi-alliance/asi-chain-client.git?rev=2fedf97e66a56b7a0b4cce06eb546d36c221b58e#2fedf97e66a56b7a0b4cce06eb546d36c221b58e"
+source = "git+https://github.com/F1R3FLY-io/rust-client.git?rev=c4b8a7044e22fea05b9a42e5bc4889f75346d920#c4b8a7044e22fea05b9a42e5bc4889f75346d920"
 dependencies = [
  "blake2",
  "bs58",
@@ -2555,19 +2552,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
-
-[[package]]
-name = "pkcs8"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
-dependencies = [
- "der 0.7.10",
- "spki 0.7.3",
-]
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -3121,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "rho-pure-eval"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "imbl",
  "models",
@@ -3134,7 +3121,7 @@ dependencies = [
 [[package]]
 name = "rholang"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3187,7 +3174,7 @@ dependencies = [
 [[package]]
 name = "rholang-parser"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=4e22339eca493c5ce3d14386c2af67af74bfffa2#4e22339eca493c5ce3d14386c2af67af74bfffa2"
+source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=3487b7e68ecadced76ab3e3d8c0881b2ef5b2661#3487b7e68ecadced76ab3e3d8c0881b2ef5b2661"
 dependencies = [
  "bitvec",
  "nonempty-collections",
@@ -3202,7 +3189,7 @@ dependencies = [
 [[package]]
 name = "rholang-tree-sitter"
 version = "0.1.2"
-source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=4e22339eca493c5ce3d14386c2af67af74bfffa2#4e22339eca493c5ce3d14386c2af67af74bfffa2"
+source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=3487b7e68ecadced76ab3e3d8c0881b2ef5b2661#3487b7e68ecadced76ab3e3d8c0881b2ef5b2661"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -3211,7 +3198,7 @@ dependencies = [
 [[package]]
 name = "rholang-tree-sitter-proc-macro"
 version = "0.1.2"
-source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=4e22339eca493c5ce3d14386c2af67af74bfffa2#4e22339eca493c5ce3d14386c2af67af74bfffa2"
+source = "git+https://github.com/F1R3FLY-io/rholang-rs?rev=3487b7e68ecadced76ab3e3d8c0881b2ef5b2661#3487b7e68ecadced76ab3e3d8c0881b2ef5b2661"
 dependencies = [
  "anyhow",
  "quote",
@@ -3237,7 +3224,7 @@ dependencies = [
 [[package]]
 name = "rspace_plus_plus"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3632,7 +3619,7 @@ dependencies = [
 [[package]]
 name = "shared"
 version = "0.1.0"
-source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=aca631e2ed02f73170558fbc3194efa48b9f1876#aca631e2ed02f73170558fbc3194efa48b9f1876"
+source = "git+https://github.com/F1R3FLY-io/f1r3node-rust.git?rev=21c50a9dd3d513a8db2e834e8fc41d026a03787f#21c50a9dd3d513a8db2e834e8fc41d026a03787f"
 dependencies = [
  "axum",
  "bincode",
