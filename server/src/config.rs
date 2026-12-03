@@ -34,6 +34,7 @@ pub struct AppConfig {
     pub private_key: Option<Secret>,
     pub claims_directory: std::path::PathBuf,
     pub network_id: String,
+    pub expected_shard_id: Option<String>,
 
     pub node_sockets: Vec<NodeSocket>,
     /// `host:http_port` list, rendered once at startup for alert context.
@@ -94,6 +95,7 @@ impl AppConfig {
                 .unwrap_or_else(|_| ".faucet-claims".into())
                 .into(),
             network_id: env::var("FAUCET_NETWORK_ID").unwrap_or_else(|_| "default".into()),
+            expected_shard_id: Self::parse_env_non_empty("FAUCET_SHARD_ID"),
 
             node_sockets,
             node_hosts_display,

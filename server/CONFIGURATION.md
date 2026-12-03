@@ -797,6 +797,10 @@ it tries the remaining validators in inventory order.
 Update that inventory and restart the faucet when retiring a validator;
 pending claims can then use a replacement without deleting their reservations.
 
+New claims use the shard reported by the selected validator in the same
+`/api/status` response that supplies the signing fee. Set the optional
+`FAUCET_SHARD_ID` to require an exact shard match before signing.
+
 Before each submission, `/api/status` on the configured HTTP port must respond
 directly and report a ready, writable validator with the same
 `networkId`, `shardId`, `version.api` and

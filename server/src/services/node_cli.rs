@@ -125,7 +125,7 @@ struct TransferCompatibility {
 impl TransferCompatibility {
     fn from_status(status: &NodeStatus) -> Result<Self> {
         anyhow::ensure!(
-            !status.network_id.is_empty() && !status.shard_id.is_empty(),
+            !status.network_id.is_empty() && !status.shard_id.trim().is_empty(),
             "Missing node network or shard identity"
         );
         Ok(Self {
@@ -289,13 +289,12 @@ impl NodeCliService {
             }
         };
 
-        let api = F1r3flyConnectionManager::new(ConnectionConfig::new(
+        let key = SigningKey::from_hex(private_key_hex)?;
+        let mut connection = ConnectionConfig::new(
             Endpoint::parse(&format!("http://{}:{}", node.host, node.grpc_port))?,
             Endpoint::parse(&format!("http://{}:{}", node.host, node.http_port))?,
-            SigningKey::from_hex(private_key_hex)?,
-        ))?;
-        let rholang =
-            build_transfer_rholang(&api.get_address()?, to_address, &self.config.faucet_amount)?;
+            key.clone(),
+        );
         let status = read_node_status(&node.host, node.http_port).await?;
         let decimals = status
             .native_token_decimals
@@ -306,15 +305,22 @@ impl NodeCliService {
         );
         let compatibility = TransferCompatibility::from_status(&status)?;
         anyhow::ensure!(
-            compatibility.shard_id == node_cli::deploy::DEFAULT_SHARD_ID,
-            "Validator shard does not match the signed deploy shard"
+            self.config
+                .expected_shard_id
+                .as_ref()
+                .is_none_or(|pin| pin == &compatibility.shard_id),
+            "Validator shard does not match FAUCET_SHARD_ID"
         );
+        connection.shard_id = compatibility.shard_id.clone();
+        let api = F1r3flyConnectionManager::new(connection)?;
+        let rholang =
+            build_transfer_rholang(&api.get_address()?, to_address, &self.config.faucet_amount)?;
         let options = transfer_deploy_options(self.config.deploy_phlo_limit, status)?;
         let signed = api
             .api()
             .prepare(&rholang, &options)
             .await?
-            .sign(SigningKey::from_hex(private_key_hex)?.secret_key());
+            .sign(key.secret_key());
         Ok(serde_json::to_vec(&PreparedTransfer {
             signed: signed.to_bytes(),
             endpoint: format!("http://{}:{}", node.host, node.grpc_port),
@@ -891,6 +897,10 @@ mod claim_tests {
                     }
                 }),
             );
+            let grpc = grpc.route(
+                "/casper.v1.DeployService/showMainChain",
+                post(|| async { grpc_response(protobuf_bytes(2, &[])) }),
+            );
             let (http_port, http_server) = serve(http).await;
             let (grpc_port, grpc_server) = serve(grpc).await;
             Self {
@@ -922,6 +932,36 @@ mod claim_tests {
         config.node_sockets = nodes.iter().map(|node| node.socket.clone()).collect();
         config.alerts_enabled = false;
         NodeCliService::new(config.clone(), AlertService::new(&config))
+    }
+
+    #[tokio::test]
+    async fn new_claim_signs_for_the_discovered_shard_and_honors_the_optional_pin() {
+        let shard = "claim-test-shard";
+        let mut status = validator_status();
+        status["shardId"] = shard.into();
+        let validator = TestValidator::start(status, Ok(String::new())).await;
+        let mut node = submission_service(&[&validator]);
+        let key = SigningKey::from_hex(&"01".repeat(32)).unwrap();
+        let public = node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+        let address = node_cli::utils::CryptoUtils::generate_vault_address(&public).unwrap();
+        node.config.private_key = Some(crate::config::Secret::new("01".repeat(32)));
+        node.config.native_token_decimals = 18;
+        node.config.expected_shard_id = None;
+        let payload = node.prepare_transfer(&address).await.unwrap();
+        let prepared: PreparedTransfer = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(prepared.compatibility.unwrap().shard_id, shard);
+        let signed = node_cli::SignedDeploy::from_bytes(&prepared.signed).unwrap();
+        // Field 11 of the verified deploy protobuf is its signed shard ID.
+        let field = protobuf_bytes(11, shard.as_bytes());
+        assert!(signed
+            .to_bytes()
+            .windows(field.len())
+            .any(|bytes| bytes == field));
+
+        node.config.expected_shard_id = Some("root".into());
+        let error = node.prepare_transfer(&address).await.unwrap_err();
+        assert!(error.to_string().contains("FAUCET_SHARD_ID"));
+        assert!(validator.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
