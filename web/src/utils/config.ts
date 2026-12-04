@@ -3,10 +3,10 @@ import { type IInputWithValidationConfig } from "@hooks/useInputWithValidation";
 const ADDRESS_START_STRING: string = "1111";
 const ADDRESS_MINIMUM_LENGTH: number = 50;
 const ADDRESS_MAXIMUM_LENGTH: number = 54;
-const DEPLOY_ID_MINIMUM_LENGTH: number = 64;
-const DEPLOY_ID_MAXIMUM_LENGTH: number = 64;
+const DEPLOY_ID_MINIMUM_LENGTH: number = 16;
+const DEPLOY_ID_MAXIMUM_LENGTH: number = 144;
 const ADDRESS_ALPHABET_REGEX: RegExp = /^[a-zA-Z0-9]+$/;
-const DEPLOY_ID_ALPHABET_REGEX: RegExp = /^[a-fA-F0-9]+$/;
+const DEPLOY_ID_ALPHABET_REGEX: RegExp = /^30(?:[a-fA-F0-9]{2}){7,71}$/;
 
 const FEEDBACK_FORM_URL: string = (
     (import.meta.env.VITE_FEEDBACK_FORM_URL || "").trim() ||

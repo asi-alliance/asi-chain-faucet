@@ -10,13 +10,8 @@ pub struct NodeSocket {
     pub http_port: u16,
 }
 
-// simple validation, proper research needed
 pub fn validate_deploy_id(deploy_id: &str) -> bool {
-    let len = deploy_id.len();
-    if len != 64 {
-        return false;
-    }
-    deploy_id.chars().all(|c| c.is_ascii_hexdigit())
+    node_cli::utils::validate_deploy_id(deploy_id)
 }
 
 async fn is_node_available(client: &Client, node: &NodeSocket) -> bool {
