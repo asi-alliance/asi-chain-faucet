@@ -8,10 +8,9 @@ const DEPLOY_ID_MAXIMUM_LENGTH: number = 160;
 const ADDRESS_ALPHABET_REGEX: RegExp = /^[a-zA-Z0-9]+$/;
 const DEPLOY_ID_ALPHABET_REGEX: RegExp = /^[a-zA-Z0-9]+$/;
 
-const FEEDBACK_FORM_URL: string = (
-    (import.meta.env.VITE_FEEDBACK_FORM_URL || "").trim() ||
-    "http://localhost:3001"
-).replace(/\/+$/, "");
+const FEEDBACK_FORM_URL: string = (import.meta.env.VITE_FEEDBACK_FORM_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
 
 const USER_GUIDE_URL: string = (
     (import.meta.env.VITE_USER_GUIDE_URL || "").trim() ||
