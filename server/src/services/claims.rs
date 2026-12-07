@@ -67,6 +67,8 @@ enum JournalEntry {
     Refused {
         refused: Reservation,
         refresh: Option<Refresh>,
+        #[serde(default)]
+        expired: bool,
     },
     PossiblySubmitted(Reservation),
 }
@@ -93,6 +95,7 @@ impl JournalEntry {
         Some(Self::Refused {
             refused: reservation,
             refresh,
+            expired: summary.expired,
         })
     }
 }
@@ -362,13 +365,23 @@ impl ClaimStore {
     ) -> Result<String, ClaimError> {
         // The guard stays held across eligibility, preparation and submission.
         if let Some(entry) = existing {
-            let (reservation, history, refresh) = match entry {
-                JournalEntry::PossiblySubmitted(reservation) => {
-                    (reservation, SubmissionHistory::PossiblyAccepted, None)
-                }
-                JournalEntry::Refused { refused, refresh } => {
-                    (refused, SubmissionHistory::NoPriorAcceptance, refresh)
-                }
+            let (reservation, history, refresh, expired) = match entry {
+                JournalEntry::PossiblySubmitted(reservation) => (
+                    reservation,
+                    SubmissionHistory::PossiblyAccepted,
+                    None,
+                    false,
+                ),
+                JournalEntry::Refused {
+                    refused,
+                    refresh,
+                    expired,
+                } => (
+                    refused,
+                    SubmissionHistory::NoPriorAcceptance,
+                    refresh,
+                    expired,
+                ),
             };
             node_cli::vault::parse_amount(&reservation.amount).map_err(anyhow::Error::from)?;
             if node.deploy_id(&reservation.signed)? != reservation.deploy_id {
@@ -390,7 +403,7 @@ impl ClaimStore {
                         }
                         // All sends were refused. Recheck eligibility below
                         // before preparing and durably replacing the deploy.
-                    } else {
+                    } else if !expired {
                         return Self::submit_reserved(guard, node, reservation, history).await;
                     }
                 }
@@ -672,6 +685,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_refusal_refreshes_a_legacy_claim_after_restart() {
+        use node_cli::DeployAdmissionReason::Expired;
+
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let store = directory.store("network").await;
+        let path = store.directory.join("recipient.json");
+        let signed = node.prepare("recipient").await.unwrap();
+        let legacy = serde_json::json!({
+            "refused": {"amount": value.to_string(), "deploy_id": "deploy1", "signed": signed},
+            "refresh": null,
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        *node.queue_refusal.lock().unwrap() = Some((Expired, Duration::ZERO));
+        assert!(matches!(
+            store.claim(&node, "recipient", &value, &value).await,
+            Err(ClaimError::Submission { deploy_id, prior_acceptance_possible: false, .. })
+                if deploy_id == "deploy1"
+        ));
+
+        let reopened = directory.store("network").await;
+        *node.queue_refusal.lock().unwrap() = None;
+        *node.balance.lock().unwrap() = value.to_string();
+        assert!(matches!(
+            reopened.claim(&node, "recipient", &value, &value).await,
+            Err(ClaimError::Ineligible)
+        ));
+        assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+
+        *node.balance.lock().unwrap() = "0".into();
+        assert_eq!(
+            reopened
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy2"
+        );
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1], vec![2]]);
+        let saved: Reservation = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.deploy_id, "deploy2");
+    }
+
+    #[tokio::test]
+    async fn expired_refusals_do_not_replace_a_claim_after_a_submission_timeout() {
+        use node_cli::DeployAdmissionReason::Expired;
+
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let store = directory.store("network").await;
+        let path = store.directory.join("recipient.json");
+        node.unknown.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            store.claim(&node, "recipient", &value, &value).await,
+            Err(ClaimError::Submission { deploy_id, .. }) if deploy_id == "deploy1"
+        ));
+        let saved = fs::read(&path).unwrap();
+
+        node.unknown.store(false, Ordering::SeqCst);
+        *node.queue_refusal.lock().unwrap() = Some((Expired, Duration::ZERO));
+        let reopened = directory.store("network").await;
+        for _ in 0..2 {
+            assert!(matches!(
+                reopened.claim(&node, "recipient", &value, &value).await,
+                Err(ClaimError::Submission { deploy_id, prior_acceptance_possible: true, .. })
+                    if deploy_id == "deploy1"
+            ));
+        }
+        assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]; 3]);
+        assert_eq!(fs::read(path).unwrap(), saved);
+    }
+
+    #[tokio::test]
     async fn queue_recovery_after_restart_obeys_the_wait_and_rechecks_eligibility() {
         use node_cli::DeployAdmissionReason::QueueFull;
 
@@ -697,6 +787,7 @@ mod tests {
         let JournalEntry::Refused {
             refused,
             refresh: Some(mut refresh),
+            expired,
         } = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
         else {
             panic!("expected proven refusal")
@@ -707,6 +798,7 @@ mod tests {
             serde_json::to_vec(&JournalEntry::Refused {
                 refused,
                 refresh: Some(refresh),
+                expired,
             })
             .unwrap(),
         )

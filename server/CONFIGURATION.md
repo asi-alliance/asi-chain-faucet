@@ -905,10 +905,12 @@ never proof that a deploy cannot execute.
 A deploy queue's `Rejected` verdict is terminal for that queue only: the same
 signed deploy may still be finalized elsewhere, so the reservation is not
 released. Reconciliation raises the `DeployFailed` alert when it observes one.
-If no validator finalizes the deploy, the recipient stays reserved until this
-procedure removes the journal entry. Prepared deploys set no explicit
-expiration, so a signed deploy stops being admissible only after the node's
-deploy lifespan passes its `validAfterBlockNumber`.
+Prepared deploys set no explicit expiration timestamp. The node checks the
+deploy lifespan against `validAfterBlockNumber`. When the Faucet records a
+typed `deploy_expired` refusal and can rule out acceptance of all submission
+attempts, the next claim rechecks eligibility and signs a fresh deploy, even
+if the observer still reports `Pending`. A previous uncertain submission
+keeps the existing reservation until its outcome can be reconciled.
 
 1. Identify the recipient and deploy ID from the claim response or error log.
    Files live at `FAUCET_CLAIMS_DIR/<hex-encoded FAUCET_NETWORK_ID>/<address>.json`.
