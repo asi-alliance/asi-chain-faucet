@@ -2,12 +2,14 @@ use crate::config::AppConfig;
 use crate::services::alerts::{AlertEvent, AlertKind, AlertService};
 use crate::utils::choose_random_node;
 use anyhow::{Context, Result};
+use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
 use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
 use node_cli::vault::build_transfer_rholang;
 use node_cli::{
     ConnectionConfig, DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi,
     F1r3flyConnectionManager, NodeHttp, SigningKey,
 };
+use prost::Message as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
@@ -187,6 +189,94 @@ async fn read_node_status(host: &str, http_port: u16) -> Result<NodeStatus> {
         response.status()
     );
     response.json().await.context("Invalid node status")
+}
+
+/// The node bounds deploy reconciliation by the citability horizon plus the
+/// merge floor-distance allowance. Keep this in step with the node's
+/// `MAX_FLOOR_DISTANCE_BLOCKS`.
+const MAX_FLOOR_DISTANCE_BLOCKS: i64 = 256;
+
+/// A deploy-finalization answer from the observer's reconciled endpoint. The
+/// basis names the finalized floor a never-observed verdict was judged against.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ReconciledFinalizationStatus {
+    state: String,
+    #[serde(default)]
+    rejection_count: u32,
+    #[serde(default)]
+    latest_block_hash: Option<String>,
+    #[serde(default)]
+    basis_block_hash: Option<String>,
+    #[serde(default)]
+    basis_block_height: Option<i64>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+impl ReconciledFinalizationStatus {
+    fn has_basis(&self) -> bool {
+        self.basis_block_hash.is_some() || self.basis_block_height.is_some()
+    }
+
+    fn into_finalization(self) -> DeployFinalizationStatus {
+        DeployFinalizationStatus {
+            state: self.state,
+            rejection_count: self.rejection_count,
+            latest_block_hash: self.latest_block_hash,
+            queue_state: None,
+            detail: self.detail,
+        }
+    }
+}
+
+/// The chain parameters needed to verify an expiry basis. The client's
+/// `NodeStatus` predates these fields, so read the same `/api/status` document
+/// into the subset reconciliation uses.
+#[derive(Debug, serde::Deserialize)]
+struct ReconciliationChainStatus {
+    #[serde(rename = "networkId", default)]
+    network_id: String,
+    #[serde(rename = "shardId")]
+    shard_id: String,
+    #[serde(rename = "deployLifespan", default)]
+    deploy_lifespan: Option<i64>,
+    #[serde(rename = "maxParentDepth", default)]
+    max_parent_depth: Option<i64>,
+    #[serde(rename = "lastFinalizedBlockNumber", default)]
+    last_finalized_block_number: Option<i64>,
+}
+
+/// Encode the persisted signed deploy as the node's own deploy request. The
+/// node verifies these exact signed fields before it reconciles a signature it
+/// has never observed.
+fn observer_deploy(signed: &[u8]) -> Result<(DeployData, serde_json::Value)> {
+    let proto = f1r3fly_models::casper::DeployDataProto::decode(signed)
+        .context("Invalid stored deploy protobuf")?;
+    let signed = DeployData::from_proto(proto)
+        .map_err(|error| anyhow::anyhow!("Invalid stored deploy: {error}"))?;
+    let request = f1r3fly_models::rust::deploy_request::DeployRequest::from_signed(&signed);
+    let body = serde_json::to_value(request).context("Unable to encode observer deploy request")?;
+    Ok((signed.data, body))
+}
+
+/// The node's strict expiry boundary: the saved deploy's post-validity
+/// carrier, the merge floor-distance allowance and the citability horizon.
+/// `None` means unlimited contestability or missing chain parameters, which
+/// can never prove expiry.
+fn expiry_bound(valid_after: i64, deploy_lifespan: i64, max_parent_depth: i64) -> Option<i64> {
+    if deploy_lifespan < 0 || max_parent_depth < 0 || max_parent_depth == i64::from(i32::MAX) {
+        return None;
+    }
+    Some(
+        valid_after
+            .saturating_add(deploy_lifespan)
+            .saturating_add(max_parent_depth)
+            .saturating_add(MAX_FLOOR_DISTANCE_BLOCKS),
+    )
+}
+
+fn is_block_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn transfer_deploy_options(configured_limit: i64, status: NodeStatus) -> Result<DeployOptions> {
@@ -522,11 +612,212 @@ impl NodeCliService {
         latest.ok_or_else(|| anyhow::anyhow!("no deploy status returned"))
     }
 
-    fn observer(&self) -> Result<NodeHttp> {
-        Ok(NodeHttp::new(Endpoint::parse(&format!(
+    fn observer_endpoint(&self) -> Result<Endpoint> {
+        Ok(Endpoint::parse(&format!(
             "http://{}:{}",
             self.config.observer_host, self.config.observer_http_port
-        ))?)?)
+        ))?)
+    }
+
+    fn observer(&self) -> Result<NodeHttp> {
+        Ok(NodeHttp::new(self.observer_endpoint()?)?)
+    }
+
+    /// Ask the observer to reconcile a saved deploy. `None` means the observer
+    /// does not serve the POST endpoint, so a signature-only lookup is the only
+    /// option it supports.
+    async fn reconciled_finalization_status(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<Option<ReconciledFinalizationStatus>> {
+        let endpoint = self.observer_endpoint()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(endpoint.connect_timeout())
+            .timeout(endpoint.request_timeout())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let url = format!("{endpoint}/api/deploy-finalization-status");
+        let response = client
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("Observer reconciliation request to {url} failed"))?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer reconciliation at {url} returned HTTP {}",
+            response.status()
+        );
+        response
+            .json()
+            .await
+            .context("Invalid observer reconciliation status")
+            .map(Some)
+    }
+
+    async fn reconciliation_chain_status(&self) -> Result<ReconciliationChainStatus> {
+        let endpoint = self.observer_endpoint()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(endpoint.connect_timeout())
+            .timeout(endpoint.request_timeout())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let url = format!("{endpoint}/api/status");
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Observer status request to {url} failed"))?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer status at {url} returned HTTP {}",
+            response.status()
+        );
+        response
+            .json()
+            .await
+            .context("Invalid observer status for expiry reconciliation")
+    }
+
+    /// A named basis is only evidence when the observer's own finalized tip is
+    /// at or above it and the deploy's validity window has provably closed.
+    /// Missing parameters, unlimited contestability and incomplete evidence all
+    /// fail closed.
+    async fn basis_proves_expiry(
+        &self,
+        status: &ReconciledFinalizationStatus,
+        deploy: &DeployData,
+        compatibility: Option<&TransferCompatibility>,
+    ) -> Result<bool> {
+        let (Some(hash), Some(height)) = (&status.basis_block_hash, status.basis_block_height)
+        else {
+            return Ok(false);
+        };
+        if !is_block_hash(hash) || height < 0 {
+            return Ok(false);
+        }
+        let chain = self.reconciliation_chain_status().await?;
+        if let Some(compatibility) = compatibility {
+            anyhow::ensure!(
+                chain.network_id == compatibility.network_id,
+                "Observer network does not match the saved claim"
+            );
+            anyhow::ensure!(
+                chain.shard_id == compatibility.shard_id,
+                "Observer shard does not match the saved claim"
+            );
+        }
+        anyhow::ensure!(
+            chain.shard_id == deploy.shard_id,
+            "Observer shard does not match the saved deploy shard"
+        );
+        if let Some(expected) = &self.config.expected_shard_id {
+            anyhow::ensure!(
+                expected == &chain.shard_id,
+                "Observer shard does not match FAUCET_SHARD_ID"
+            );
+        }
+        let (Some(lifespan), Some(depth), Some(finalized)) = (
+            chain.deploy_lifespan,
+            chain.max_parent_depth,
+            chain
+                .last_finalized_block_number
+                .filter(|height| *height >= 0),
+        ) else {
+            return Ok(false);
+        };
+        let Some(bound) = expiry_bound(deploy.valid_after_block_number, lifespan, depth) else {
+            return Ok(false);
+        };
+        Ok(height <= finalized && height > bound)
+    }
+
+    /// Reconcile a possibly submitted reservation with its saved signed deploy.
+    /// Only a terminal `Expired` with valid finalized-basis evidence (or a
+    /// recorded terminal register verdict) releases it; every unverifiable
+    /// answer stays `Pending`.
+    async fn claim_status(
+        &self,
+        id: &str,
+        saved: &[u8],
+    ) -> Result<crate::services::claims::ClaimStatus> {
+        use crate::services::claims::ClaimStatus;
+
+        let prepared: PreparedTransfer = serde_json::from_slice(saved)?;
+        let deploy = node_cli::SignedDeploy::from_bytes(&prepared.signed)?;
+        anyhow::ensure!(
+            deploy.id() == id,
+            "Claim journal deploy ID does not match its signed bytes"
+        );
+        let (deploy_data, body) = observer_deploy(&prepared.signed)?;
+        let Some(status) = self.reconciled_finalization_status(&body).await? else {
+            return self
+                .claim_status_from_finalization(id, self.finalization_status(id).await?)
+                .await;
+        };
+
+        if status.state == "Pending" && status.latest_block_hash.is_none() {
+            if let Some(rejection) = self.queue_rejection(id).await {
+                self.report_deploy_failure(id, &rejection);
+            }
+        }
+        if status.state == "Expired" {
+            let proven = if status.has_basis() {
+                self.basis_proves_expiry(&status, &deploy_data, prepared.compatibility.as_ref())
+                    .await?
+            } else {
+                // A terminal record answers without a basis. The node writes it
+                // from finalized lifecycle evidence; a bare unproven answer can
+                // only be a register verdict.
+                status.rejection_count > 0 || status.latest_block_hash.is_some()
+            };
+            if !proven {
+                return Ok(ClaimStatus::Pending);
+            }
+        }
+        self.claim_status_from_finalization(id, status.into_finalization())
+            .await
+    }
+
+    async fn claim_status_from_finalization(
+        &self,
+        id: &str,
+        status: DeployFinalizationStatus,
+    ) -> Result<crate::services::claims::ClaimStatus> {
+        use crate::services::claims::ClaimStatus;
+        Ok(match status.state.as_str() {
+            "Finalized" => {
+                let block = status
+                    .latest_block_hash
+                    .as_ref()
+                    .filter(|hash| !hash.is_empty())
+                    .context("Missing finalized block hash")?;
+                let (system_deploy_error, errored) =
+                    self.fetch_deploy_error(id, &self.observer()?).await;
+                if errored || system_deploy_error.is_some() {
+                    self.alert_deploy_error(id, &status.state, &system_deploy_error);
+                }
+                // A vault rejection does not change canonical finality. Keep the
+                // inclusion block so reconciliation still verifies the balance.
+                ClaimStatus::Finalized(block.clone())
+            }
+            "Failed" => ClaimStatus::Failed,
+            "Expired" => ClaimStatus::Expired,
+            // A queue-local rejection cannot establish the outcome at another validator.
+            // Nothing else reports it when the browser stops polling, so alert here
+            // and leave the reservation for the recovery procedure.
+            "Rejected" => {
+                self.report_deploy_failure(id, &status);
+                ClaimStatus::Pending
+            }
+            _ => ClaimStatus::Pending,
+        })
     }
 
     /// Read `/api/deploy/{id}` and return its `(systemDeployError, errored)`.
@@ -691,36 +982,8 @@ impl crate::services::claims::ClaimNode for NodeCliService {
             })?;
         Ok(())
     }
-    async fn status(&self, id: &str) -> Result<crate::services::claims::ClaimStatus> {
-        use crate::services::claims::ClaimStatus;
-        let status = self.finalization_status(id).await?;
-        Ok(match status.state.as_str() {
-            "Finalized" => {
-                let block = status
-                    .latest_block_hash
-                    .as_ref()
-                    .filter(|hash| !hash.is_empty())
-                    .context("Missing finalized block hash")?;
-                let (system_deploy_error, errored) =
-                    self.fetch_deploy_error(id, &self.observer()?).await;
-                if errored || system_deploy_error.is_some() {
-                    self.alert_deploy_error(id, &status.state, &system_deploy_error);
-                }
-                // A vault rejection does not change canonical finality. Keep the
-                // inclusion block so reconciliation still verifies the balance.
-                ClaimStatus::Finalized(block.clone())
-            }
-            "Failed" => ClaimStatus::Failed,
-            "Expired" => ClaimStatus::Expired,
-            // A queue-local rejection cannot establish the outcome at another validator.
-            // Nothing else reports it when the browser stops polling, so alert here
-            // and leave the reservation for the recovery procedure.
-            "Rejected" => {
-                self.report_deploy_failure(id, &status);
-                ClaimStatus::Pending
-            }
-            _ => ClaimStatus::Pending,
-        })
+    async fn status(&self, id: &str, saved: &[u8]) -> Result<crate::services::claims::ClaimStatus> {
+        self.claim_status(id, saved).await
     }
 }
 
@@ -941,6 +1204,81 @@ mod claim_tests {
         NodeCliService::new(config.clone(), AlertService::new(&config))
     }
 
+    fn observer_service(port: u16) -> NodeCliService {
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = port;
+        config.alerts_enabled = false;
+        NodeCliService::new(config.clone(), AlertService::new(&config))
+    }
+
+    fn chain_status(
+        deploy_lifespan: Option<i64>,
+        max_parent_depth: Option<i64>,
+        last_finalized_block_number: Option<i64>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "networkId": "test-chain",
+            "shardId": "root",
+            "deployLifespan": deploy_lifespan,
+            "maxParentDepth": max_parent_depth,
+            "lastFinalizedBlockNumber": last_finalized_block_number
+        })
+    }
+
+    fn finalization(
+        state: &str,
+        rejection_count: u32,
+        latest_block_hash: Option<&str>,
+        basis: Option<(&str, i64)>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "state": state,
+            "rejection_count": rejection_count,
+            "latest_block_hash": latest_block_hash,
+            "basis_block_hash": basis.map(|(hash, _)| hash),
+            "basis_block_height": basis.map(|(_, height)| height)
+        })
+    }
+
+    async fn reconciliation_observer(
+        reply: Arc<Mutex<serde_json::Value>>,
+        chain: Arc<Mutex<serde_json::Value>>,
+        captured: Arc<Mutex<Option<serde_json::Value>>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/api/deploy-finalization-status",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let reply = reply.clone();
+                    let captured = captured.clone();
+                    async move {
+                        *captured.lock().unwrap() = Some(body);
+                        Json(reply.lock().unwrap().clone())
+                    }
+                }),
+            )
+            .route(
+                "/api/status",
+                get(move || {
+                    let chain = chain.clone();
+                    async move { Json(chain.lock().unwrap().clone()) }
+                }),
+            );
+        serve(app).await
+    }
+
+    async fn claim_status(
+        node: &NodeCliService,
+        prepared: &PreparedTransfer,
+    ) -> anyhow::Result<ClaimStatus> {
+        let saved = serde_json::to_vec(prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        ClaimNode::status(node, &id, &saved).await
+    }
+
     #[tokio::test]
     async fn new_claim_signs_for_the_discovered_shard_and_honors_the_optional_pin() {
         // The signed deploy must preserve the validator's shard ID exactly.
@@ -1158,9 +1496,13 @@ mod claim_tests {
             "http://127.0.0.1:{port}/alerts"
         )));
         let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let id = "a".repeat(64);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(matches!(
-            ClaimNode::status(&node, &id).await.unwrap(),
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
             ClaimStatus::Pending
         ));
         let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
@@ -1582,9 +1924,13 @@ mod claim_tests {
             "http://127.0.0.1:{port}/alerts"
         )));
         let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let id = "a".repeat(128);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(
-            matches!(ClaimNode::status(&node, &id).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
+            matches!(ClaimNode::status(&node, &id, &saved).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
         );
         let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
@@ -1610,8 +1956,13 @@ mod claim_tests {
         config.observer_http_port = port;
         config.alerts_enabled = false;
         let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(
-            matches!(ClaimNode::status(&node, &"a".repeat(128)).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
+            matches!(ClaimNode::status(&node, &id, &saved).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
         );
         server.abort();
     }
@@ -1780,7 +2131,12 @@ mod claim_tests {
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
         let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let error = ClaimNode::status(&node, "abcd").await.err().unwrap();
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let error = ClaimNode::status(&node, &id, &saved).await.err().unwrap();
         assert!(error.to_string().contains("HTTP 404"));
         assert!(error
             .to_string()
@@ -1794,7 +2150,7 @@ mod claim_tests {
         let app = Router::new().route(
             "/api/deploy-finalization-status/{id}",
             get(|Path(id): Path<String>| async move {
-                assert_eq!(id.len(), 64);
+                assert!(!id.is_empty());
                 assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
                 Json(serde_json::json!({"state": "Pending", "rejection_count": 0, "latest_block_hash": null}))
             }),
@@ -1806,8 +2162,13 @@ mod claim_tests {
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
         let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(matches!(
-            ClaimNode::status(&node, &"a".repeat(64)).await.unwrap(),
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
             ClaimStatus::Pending
         ));
         server.abort();
@@ -1833,8 +2194,236 @@ mod claim_tests {
             config.observer_host = "127.0.0.1".into();
             config.observer_http_port = port;
             let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-            assert!(ClaimNode::status(&node, &"a".repeat(64)).await.is_err());
+            let prepared = prepared_transfer(String::new());
+            let saved = serde_json::to_vec(&prepared).unwrap();
+            let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+                .unwrap()
+                .id();
+            assert!(ClaimNode::status(&node, &id, &saved).await.is_err());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_posts_the_exact_saved_deploy_and_keeps_pending() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured.clone()).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        let body = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(body["data"]["term"], "Nil");
+        assert_eq!(body["data"]["phloPrice"], "1");
+        assert_eq!(body["data"]["phloLimit"], 50_000);
+        assert_eq!(body["data"]["validAfterBlockNumber"], 10);
+        assert_eq!(body["data"]["shardId"], "root");
+        assert_eq!(
+            body["data"]["expiration_timestamp"],
+            serde_json::Value::Null
+        );
+        assert_eq!(body["signature"], id);
+        assert_eq!(body["sigAlgorithm"], "secp256k1");
+        let deployer = body["deployer"].as_str().unwrap();
+        assert_eq!(deployer.len(), 130);
+        assert!(deployer.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        // The observer decodes and verifies these fields; the round trip must
+        // keep the original signature and every signed value.
+        let request: f1r3fly_models::rust::deploy_request::DeployRequest =
+            serde_json::from_value(body.clone()).unwrap();
+        let signed = request.to_signed().unwrap();
+        assert_eq!(
+            signed
+                .sig
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            id
+        );
+        assert_eq!(signed.data.term, "Nil");
+        assert_eq!(signed.data.phlo_limit, 50_000);
+        assert_eq!(signed.data.valid_after_block_number, 10);
+        assert_eq!(signed.data.shard_id, "root");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn observer_lag_and_delayed_inclusion_stay_pending_until_finalized() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+
+        // A resolved floor below the expiry bound does not prove anything:
+        // delayed inclusion is still possible.
+        let basis_hash = "ab".repeat(32);
+        *reply.lock().unwrap() = finalization("Pending", 0, None, Some((&basis_hash, 306)));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // Missing history leaves the basis unresolved.
+        *reply.lock().unwrap() = finalization("Pending", 0, None, None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // A delayed inclusion answers Finalized and keeps the inclusion block.
+        let block = "cd".repeat(32);
+        *reply.lock().unwrap() = finalization("Finalized", 0, Some(&block), None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Finalized(hash) if hash == block
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn expiry_boundary_and_evidence_are_verified() {
+        let reply = Arc::new(Mutex::new(finalization("Expired", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) =
+            reconciliation_observer(reply.clone(), chain.clone(), captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let hash = "ab".repeat(32);
+
+        // validAfter(10) + lifespan(30) + maxParentDepth(10) + 256 = 306.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 306)));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // A basis ahead of this observer's own finalized tip is not canonical
+        // evidence yet.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 307)));
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(306));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // bound + 1 with a finalized basis releases the reservation.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(307));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+
+        // Unlimited contestability never proves expiry.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(i64::from(i32::MAX)), Some(400));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // Missing chain parameters keep the reservation until they are known.
+        for chain_status in [
+            chain_status(None, Some(10), Some(400)),
+            chain_status(Some(30), None, Some(400)),
+            chain_status(Some(30), Some(10), None),
+            chain_status(Some(30), Some(10), Some(-1)),
+        ] {
+            *chain.lock().unwrap() = chain_status;
+            assert!(matches!(
+                claim_status(&node, &prepared).await.unwrap(),
+                ClaimStatus::Pending
+            ));
+        }
+
+        // An incomplete or malformed basis is unresolved, not proof.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(400));
+        for basis in [
+            serde_json::json!({"basis_block_hash": hash, "basis_block_height": null}),
+            serde_json::json!({"basis_block_hash": null, "basis_block_height": 307}),
+            serde_json::json!({"basis_block_hash": "abcd", "basis_block_height": 307}),
+        ] {
+            *reply.lock().unwrap() = finalization("Expired", 0, None, None);
+            reply
+                .lock()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .extend(basis.as_object().unwrap().clone());
+            assert!(matches!(
+                claim_status(&node, &prepared).await.unwrap(),
+                ClaimStatus::Pending
+            ));
+        }
+
+        // The observer must not reconcile a deploy for another network or shard.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 307)));
+        for (field, value, expected) in [
+            ("networkId", "another-chain", "network"),
+            ("shardId", "another-shard", "shard"),
+        ] {
+            let mut foreign = chain_status(Some(30), Some(10), Some(400));
+            foreign[field] = serde_json::json!(value);
+            *chain.lock().unwrap() = foreign;
+            let error = claim_status(&node, &prepared).await.err().unwrap();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn unresolved_expiry_stays_pending_while_register_verdicts_are_terminal() {
+        let reply = Arc::new(Mutex::new(finalization("Expired", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+
+        // No basis and no register evidence cannot prove expiry.
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // A register terminal verdict carries a rejection or inclusion record.
+        *reply.lock().unwrap() = finalization("Expired", 1, None, None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        let block = "ef".repeat(32);
+        *reply.lock().unwrap() = finalization("Expired", 0, Some(&block), None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn observers_without_reconciliation_keep_the_register_lookup() {
+        let app = Router::new().route(
+            "/api/deploy-finalization-status/{id}",
+            get(|| async { Json(serde_json::json!({"state": "Expired", "rejection_count": 0})) }),
+        );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        observer.abort();
     }
 }

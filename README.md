@@ -109,8 +109,13 @@ only `FAUCET_AMOUNT`. Review all three settings together. Startup logs show
 the effective amount and ceiling in ASI and atomic units.
 
 The observer must serve `/api/balance/{address}` and
-`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
-as an error when querying deploy status. Preserve `FAUCET_CLAIMS_DIR` and
+`/api/deploy-finalization-status/{id}`. For a deploy it has never observed, claim
+recovery also uses `POST /api/deploy-finalization-status` with the saved signed
+deploy. The faucet verifies a reconciled expiry against `/api/status`
+(`deployLifespan`, `maxParentDepth` and `lastFinalizedBlockNumber`). Missing
+finalization support is reported as an error when querying deploy status; an
+observer without the reconciliation endpoint keeps signature-only results, so a
+never-observed deploy remains pending. Preserve `FAUCET_CLAIMS_DIR` and
 `FAUCET_NETWORK_ID` across upgrades. Follow the
 [reservation recovery procedure](server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
 before changing any journal files.
