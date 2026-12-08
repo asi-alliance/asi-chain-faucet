@@ -147,6 +147,20 @@ impl Drop for ClaimGuard {
 }
 
 impl ClaimGuard {
+    async fn sync_existing(&mut self) -> Result<()> {
+        let journal = self.0.take().expect("claim owns its journal");
+        let guard = tokio::task::spawn_blocking(move || {
+            // A prior rename may be visible even if its directory sync failed.
+            File::open(&journal.path)?.sync_all()?;
+            journal.sync_directory()?;
+            Ok::<_, anyhow::Error>(Self(Some(journal), tokio::runtime::Handle::current()))
+        })
+        .await
+        .context("Claim persistence worker failed")??;
+        *self = guard;
+        Ok(())
+    }
+
     async fn save<T: Serialize + Send + 'static>(&mut self, reservation: T) -> Result<T> {
         let journal = self.0.take().expect("claim owns its journal");
         let (guard, reservation) = tokio::task::spawn_blocking(move || {
@@ -332,14 +346,6 @@ impl ClaimStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(anyhow::Error::from(error).into()),
             };
-            if existing.is_some() {
-                // Repair durability if a previous writer renamed the journal
-                // but failed its directory sync. Never resend merely visible bytes.
-                File::open(&journal.path)
-                    .and_then(|file| file.sync_all())
-                    .map_err(anyhow::Error::from)?;
-                journal.sync_directory()?;
-            }
             Ok((
                 ClaimGuard(Some(journal), tokio::runtime::Handle::current()),
                 existing,
@@ -449,6 +455,7 @@ impl ClaimStore {
             // Clear any refusal proof durably before exposing the bytes to a node.
             guard.save(reservation).await?
         } else {
+            guard.sync_existing().await?;
             reservation
         };
         let deploy_id = reservation.deploy_id.clone();
@@ -921,13 +928,14 @@ mod tests {
     #[tokio::test]
     async fn finalization_requires_updated_balance_and_keeps_strict_boundary() {
         let directory = Directory::new();
-        let store = directory.store("network").await;
+        let mut store = directory.store("network").await;
         let node = FakeNode::new();
         store
             .claim(&node, "recipient", &amount(), &amount())
             .await
             .unwrap();
         *node.state.lock().unwrap() = "Finalized".into();
+        store.fail_directory_sync = true;
         for balance in ["10", "11"] {
             *node.finalized_balance.lock().unwrap() = balance.into();
             assert!(matches!(
@@ -935,6 +943,8 @@ mod tests {
                 Err(ClaimError::Ineligible)
             ));
         }
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+        store.fail_directory_sync = false;
         node.unavailable.store(true, Ordering::SeqCst);
         assert!(store
             .claim(&node, "recipient", &amount(), &amount())
@@ -1189,12 +1199,14 @@ mod tests {
         assert!(!store.directory.join("recipient.json").exists());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(matches!(
-            store
-                .claim(node.as_ref(), "another", &amount(), &amount())
-                .await,
-            Err(ClaimError::Unavailable(_))
-        ));
+        for address in ["recipient", "another"] {
+            assert!(matches!(
+                store
+                    .claim(node.as_ref(), address, &amount(), &amount())
+                    .await,
+                Err(ClaimError::Unavailable(_))
+            ));
+        }
         assert!(matches!(
             other_process
                 .claim(node.as_ref(), "recipient", &amount(), &amount())

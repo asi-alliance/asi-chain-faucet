@@ -106,7 +106,8 @@ Balance at or above the eligibility ceiling (400 Bad Request):
 }
 ```
 
-Claim reconciliation, preparation or journal storage unavailable (503 Service Unavailable):
+Claim capacity exhausted or claim reconciliation, preparation or journal storage
+unavailable (503 Service Unavailable):
 ```json
 {
   "error": "Claim unavailable. Any existing reservation is retained; retry later.",
@@ -114,6 +115,12 @@ Claim reconciliation, preparation or journal storage unavailable (503 Service Un
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
+
+Each Faucet process has 16 claim-processing slots. `POST /transfer` reserves a
+slot before attempting the recipient journal lock and holds it until that lock
+closes. If all slots are occupied, the request returns HTTP 503 even if a claim
+for the same recipient is already in progress. With a slot available, a busy
+recipient lock returns HTTP 409.
 
 Submission errors carry the original `deploy_id` and keep its reservation.
 The API returns queue retry hints in seconds in the `Retry-After` header and
@@ -171,8 +178,13 @@ the original `deploy_id` and shows the transfer error.
 
 **Processing Flow:**
 
-1. Validate the address and acquire the network/recipient journal lock; an active claim returns 409.
-2. Reconcile an existing reservation. `Pending` retries may resubmit the same signed bytes and return the same deploy ID. Missing status or reconciliation errors return 503 and retain the reservation. Finalized claims require an updated finalized balance.
+1. Validate the address, reserve a claim-processing slot and acquire the network/recipient journal lock.
+2. Check the status of an existing reservation. Before resubmitting a `Pending`
+   deploy, sync the journal file and its parent directory, then send the original
+   signed bytes. A sync failure returns 503 before submission and retains the
+   reservation. Missing status or reconciliation errors also return 503 and retain
+   the reservation. For a finalized claim, read an updated finalized balance and
+   return 400 if it meets or exceeds the ceiling.
 3. Read the recipient balance and require it to be strictly below the eligibility ceiling before preparing a new claim.
 4. Select a random validator node with an availability check:
    - Nodes are shuffled randomly
@@ -458,9 +470,10 @@ resulting balance may exceed it. Only one deploy per network/recipient may be
 pending. The journal retains the submission outcome across restart. Each
 `POST /transfer` response for a submission includes the affected deploy ID.
 
-A concurrent active request returns 409 (retry shortly). Reconciliation or
-journal failures return 503 and preserve existing reservations. Node-reported
-canonical terminal states are reconciled before admitting another distribution.
+With a processing slot available, a busy recipient lock returns 409 (retry
+shortly). Reconciliation or journal failures return 503 and preserve existing
+reservations. Node-reported canonical terminal states are reconciled before
+admitting another distribution.
 Finalized claims require an updated finalized balance. When the observer reports
 `Pending` without an inclusion block, the faucet checks configured validator
 HTTP endpoints for queue-local rejections. A queue-local rejection
