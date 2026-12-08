@@ -75,9 +75,10 @@ Content-Type: application/json
 
 **Error Responses:**
 
-Every error body has the shape below. `error` carries a machine code from the
-table in "Submission errors"; other failures use a human-readable message.
-`details` may be `null`, and `deploy_id` is omitted when it does not apply.
+Every error body has the shape below. `error` carries a short machine code;
+claim and submission failures use the codes in the tables below. `details` is
+a distinct human-readable explanation, may be `null`, and `deploy_id` is
+omitted when it does not apply.
 
 ```json
 {
@@ -100,8 +101,17 @@ Invalid address format (400 Bad Request):
 Balance at or above the eligibility ceiling (400 Bad Request):
 ```json
 {
-  "error": "Address balance must be strictly below the pre-claim eligibility threshold.",
+  "error": "claim_ineligible",
   "details": "Address balance must be strictly below the pre-claim eligibility threshold.",
+  "timestamp": "2025-10-29T12:34:56.789Z"
+}
+```
+
+Another request holds the recipient's claim lock (409 Conflict):
+```json
+{
+  "error": "claim_busy",
+  "details": "A claim for this address is being processed. Retry shortly.",
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
@@ -109,18 +119,22 @@ Balance at or above the eligibility ceiling (400 Bad Request):
 Claim reconciliation, preparation or journal storage unavailable (503 Service Unavailable):
 ```json
 {
-  "error": "Claim unavailable. Any existing reservation is retained; retry later.",
+  "error": "claim_unavailable",
   "details": "Claim unavailable. Any existing reservation is retained; retry later.",
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
 
+Claim failures preserve the existing status codes and reservation behavior.
 Submission errors carry the original `deploy_id` and keep its reservation.
 The API returns queue retry hints in seconds in the `Retry-After` header and
 exposes this header to cross-origin browser clients.
 
 | HTTP | Error code | Meaning |
 |---|---|---|
+| 400 | `claim_ineligible` | Balance is at or above the pre-claim eligibility ceiling |
+| 409 | `claim_busy` | Another request holds the recipient's claim lock |
+| 503 | `claim_unavailable` | Claim reconciliation, preparation or journal storage is unavailable |
 | 503 | `deploy_pool_busy`, `deploy_admission_busy`, `invalid_deploy_window` | Temporary admission refusal |
 | 503 | `deploy_queue_full` (queue full), `node_unavailable`, `deploy_queue_stopped` | Queue capacity or availability refusal |
 | 503 | `deploy_queue_full` (deployer share full) | Queue holds too many of the faucet's deploys |
@@ -191,9 +205,9 @@ the original `deploy_id` and shows the transfer error.
 
 **Status Codes:**
 - `200 OK` - A signed claim is reserved; this does not prove successful submission or transfer
-- `400 Bad Request` - Invalid address or balance at or above the eligibility ceiling
-- `409 Conflict` - A concurrent request holds this recipient's claim lock
-- `503 Service Unavailable` - Balance, reconciliation, preparation or journal storage is unavailable
+- `400 Bad Request` - Invalid address (`Validation Error`) or balance at or above the eligibility ceiling (`claim_ineligible`)
+- `409 Conflict` - Another request holds this recipient's claim lock (`claim_busy`)
+- `503 Service Unavailable` - Balance, reconciliation, preparation or journal storage is unavailable (`claim_unavailable`)
 
 ---
 
@@ -426,12 +440,12 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 
 | HTTP Status | Error Type | Description |
 |-------------|------------|-------------|
-| 400 | Validation Error | Invalid input format or business rule violation |
+| 400 | `Validation Error` / `claim_ineligible` | Invalid input format, business rule violation, or balance at or above the eligibility ceiling |
 | 408 | Request Timeout | Deploy status query exceeded its 7 second route timeout |
-| 409 | Conflict | Another request holds the recipient's claim lock |
+| 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 413 | Payload Too Large | Request body exceeds 1MB limit |
 | 500 | Internal Server Error | Server-side error during processing |
-| 503 | Service Unavailable | Claim reconciliation, preparation or journal storage is unavailable |
+| 503 | `claim_unavailable` | Claim reconciliation, preparation or journal storage is unavailable |
 
 ---
 
