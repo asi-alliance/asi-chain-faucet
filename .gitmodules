@@ -1,4 +1,4 @@
 [submodule "rust-client"]
 	path = server/rust-client
-	url = https://github.com/singnet/rust-client.git
-	branch = main
+	url = git@github.com:asi-alliance/asi-chain-client.git
+	branch = feature/cost-accounted-f1r3node-asi-main-scala
