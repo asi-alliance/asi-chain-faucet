@@ -60,11 +60,18 @@ impl QueueCause {
 pub(crate) struct ConfirmedRefusals {
     pub fresh_cause: Option<QueueCause>,
     pub wait: Duration,
+    pub expired: bool,
 }
 
 impl ConfirmedRefusals {
     pub fn record(&mut self, error: &node_cli::Error) {
-        if let node_cli::Error::DeployAdmissionRefused { retry_after, .. } = error {
+        if let node_cli::Error::DeployAdmissionRefused {
+            reason,
+            retry_after,
+            ..
+        } = error
+        {
+            self.expired |= *reason == DeployAdmissionReason::Expired;
             self.wait = self.wait.max(retry_after.unwrap_or_default());
             if let Some(cause) =
                 QueueCause::from_refusal(error).filter(|c| *c != QueueCause::DeployerShare)
