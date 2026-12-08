@@ -318,7 +318,7 @@ impl NodeCliService {
                 .is_none_or(|pin| pin == &compatibility.shard_id),
             "Validator shard does not match FAUCET_SHARD_ID"
         );
-        connection.shard_id = compatibility.shard_id.clone();
+        connection.shard_id = Some(compatibility.shard_id.clone());
         let api = F1r3flyConnectionManager::new(connection)?;
         let rholang =
             build_transfer_rholang(&api.get_address()?, to_address, &self.config.faucet_amount)?;
@@ -943,7 +943,8 @@ mod claim_tests {
 
     #[tokio::test]
     async fn new_claim_signs_for_the_discovered_shard_and_honors_the_optional_pin() {
-        let shard = "claim-test-shard";
+        // The signed deploy must preserve the validator's shard ID exactly.
+        let shard = "claim-test-shard ";
         let mut status = validator_status();
         status["shardId"] = shard.into();
         let validator = TestValidator::start(status, Ok(String::new())).await;
