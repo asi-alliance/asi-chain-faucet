@@ -3,14 +3,16 @@ services:
     build:
       context: .
       args:
-        # Build-time setting baked into the static bundle.
-        VITE_BASE_URL: ${VITE_BASE_URL:-/api}
+        # Keep /api so the Compose build cannot inherit a developer's web/.env
+        # value and bypass the same-origin /api proxy.
+        VITE_BASE_URL: /api
     container_name: ${FAUCET_WEB_CONTAINER_NAME:-asi-chain-faucet}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      # Runtime upstream for the /api/ proxy. Absolute URL, no trailing slash.
-      FAUCET_API_ORIGIN: "${FAUCET_API_ORIGIN:-http://host.docker.internal:40470}"
+      # Runtime upstream for the /api/ proxy. When unset or empty, the
+      # entrypoint default applies. A trailing slash is normalized.
+      - FAUCET_API_ORIGIN
     ports:
       - "${WEB_PORT:-3000}:80"
     restart: unless-stopped

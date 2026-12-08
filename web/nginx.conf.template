@@ -32,9 +32,9 @@ server {
     }
 
     # Same-origin backend access for browsers outside this server.
-    # The nginx entrypoint renders this template at container start and
-    # replaces FAUCET_API_ORIGIN with the runtime value. Keep the origin
-    # free of a trailing slash; the trailing slash below strips /api/.
+    # The nginx entrypoint normalizes and validates FAUCET_API_ORIGIN, then
+    # renders this template at container start. The trailing slash below
+    # strips the /api/ prefix before forwarding.
     location /api/ {
         proxy_pass ${FAUCET_API_ORIGIN}/;
         proxy_http_version 1.1;

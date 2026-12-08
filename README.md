@@ -139,13 +139,15 @@ Frontend available at `http://localhost:5173`.
 ### Running the Frontend in Docker
 
 The image builds with `VITE_BASE_URL=/api`, a build-time setting baked into the
-static bundle. It takes precedence over a value in `web/.env`; Compose exposes
-the same build argument as `VITE_BASE_URL`. Nginx forwards `/api/` to the
+static bundle. It takes precedence over a value in `web/.env`. Compose keeps the
+same build argument fixed at `/api` so a developer's `web/.env` cannot bypass
+the same-origin proxy; a different base path requires
+`docker build --build-arg VITE_BASE_URL=...`. Nginx forwards `/api/` to the
 runtime upstream `FAUCET_API_ORIGIN`.
 
-The image sets `FAUCET_API_ORIGIN=http://host.docker.internal:40470` as its
-default. A container environment variable overrides that default without
-rebuilding the image, so the backend can listen on any host and port:
+The container defaults to `FAUCET_API_ORIGIN=http://host.docker.internal:40470`.
+A container environment variable overrides that default without rebuilding the
+image, so the backend can listen on any host and port:
 
 ```bash
 docker build -t asi-chain-faucet-web web
@@ -155,16 +157,17 @@ docker run --rm -p 3000:80 \
   asi-chain-faucet-web
 ```
 
-`FAUCET_API_ORIGIN` is an absolute URL with a scheme and an optional port. Do
-not add a trailing slash. The official nginx entrypoint renders
-`nginx.conf.template` when the container starts, so changing the upstream does
-not require a rebuild. Run the backend with `SERVER_HOST=0.0.0.0` and a
-`SERVER_PORT` matching the configured upstream.
+`FAUCET_API_ORIGIN` is an absolute `http://` or `https://` URL with an optional
+port. A trailing slash is normalized, and an empty value falls back to the
+default. A value without a supported scheme stops the container during startup.
+The official nginx entrypoint renders `nginx.conf.template` when the container
+starts, so changing the upstream does not require a rebuild. Run the backend
+with `SERVER_HOST=0.0.0.0` and a `SERVER_PORT` matching the configured upstream.
 
 The web Compose service sets
 `extra_hosts: ["host.docker.internal:host-gateway"]` so the container can reach
-the host on Linux, and accepts `FAUCET_API_ORIGIN`, `VITE_BASE_URL`, `WEB_PORT`
-and `FAUCET_WEB_CONTAINER_NAME` overrides. From the `web/` directory:
+the host on Linux, and accepts `FAUCET_API_ORIGIN`, `WEB_PORT` and
+`FAUCET_WEB_CONTAINER_NAME` overrides. From the `web/` directory:
 
 ```bash
 FAUCET_API_ORIGIN=http://host.docker.internal:5055 docker compose up --build -d
@@ -172,8 +175,8 @@ FAUCET_API_ORIGIN=http://host.docker.internal:5055 docker compose up --build -d
 
 The frontend is then available at `http://localhost:3000` (or `WEB_PORT`).
 `web/tests/nginx-proxy-smoke.sh` builds the stack through Compose, serves a stub
-`/config` response on a non-default port and verifies that `/api/config`
-reaches it through Nginx.
+`/config` response on a non-default port, configures the upstream with a
+trailing slash and verifies that `/api/config` reaches it through Nginx.
 
 ---
 

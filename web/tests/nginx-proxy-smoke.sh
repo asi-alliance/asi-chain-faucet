@@ -16,6 +16,40 @@ stub_dir="$(mktemp -d)"
 python_bin="${PYTHON:-}"
 stub_pid=""
 
+# Isolate Compose and export its inputs before anything can fail, so the
+# cleanup trap can never target a developer's default Compose project.
+export COMPOSE_PROJECT_NAME="$project_name"
+export FAUCET_WEB_CONTAINER_NAME="$container_name"
+export WEB_PORT="$frontend_port"
+# Include a trailing slash to verify that the entrypoint normalizes it; nginx
+# must still request /config from the stub, not //config.
+export FAUCET_API_ORIGIN="http://host.docker.internal:${backend_port}/"
+
+dump_logs() {
+    echo "--- web Compose logs ---" >&2
+    (cd "$web_dir" && docker compose logs --no-color --tail=200) >&2 || true
+    if [[ -f "$stub_dir/backend.log" ]]; then
+        echo "--- stub backend log ---" >&2
+        cat "$stub_dir/backend.log" >&2
+    fi
+}
+
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM
+    if [[ "$status" -ne 0 ]]; then
+        dump_logs
+    fi
+    if [[ -n "$stub_pid" ]]; then
+        kill "$stub_pid" >/dev/null 2>&1 || true
+        wait "$stub_pid" >/dev/null 2>&1 || true
+    fi
+    (cd "$web_dir" && docker compose down --volumes --remove-orphans >/dev/null 2>&1) || true
+    rm -rf "$stub_dir"
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+
 if [[ -z "$python_bin" ]]; then
     if command -v python3 >/dev/null 2>&1; then
         python_bin=python3
@@ -27,32 +61,13 @@ if [[ -z "$python_bin" ]]; then
     fi
 fi
 
-cleanup() {
-    status=$?
-    trap - EXIT INT TERM
-    if [[ -n "$stub_pid" ]]; then
-        kill "$stub_pid" >/dev/null 2>&1 || true
-        wait "$stub_pid" >/dev/null 2>&1 || true
-    fi
-    (cd "$web_dir" && docker compose down --volumes --remove-orphans >/dev/null 2>&1) || true
-    rm -rf "$stub_dir"
-    exit "$status"
-}
-trap cleanup EXIT INT TERM
-
-expected='{"eligibility_policy":"strict_pre_claim_threshold","native_token_decimals":18,"faucet_amount":"10000","eligibility_ceiling":"20000"}'
+expected='{"eligibility_policy":"strict_pre_claim_threshold","native_token_decimals":18,"faucet_amount":"10000000000000000000000","eligibility_ceiling":"20000000000000000000000"}'
 printf '%s' "$expected" > "$stub_dir/config"
 
+# Bind to all host interfaces so the Docker Linux host gateway can reach it.
 "$python_bin" -m http.server "$backend_port" --bind 0.0.0.0 --directory "$stub_dir" \
     >"$stub_dir/backend.log" 2>&1 &
 stub_pid=$!
-
-# Export Compose inputs so cleanup uses the same project and configuration.
-export COMPOSE_PROJECT_NAME="$project_name"
-export FAUCET_WEB_CONTAINER_NAME="$container_name"
-export WEB_PORT="$frontend_port"
-export FAUCET_API_ORIGIN="http://host.docker.internal:${backend_port}"
-export VITE_BASE_URL="/api"
 
 stub_url="http://127.0.0.1:${backend_port}/config"
 for _ in $(seq 1 50); do
@@ -60,16 +75,24 @@ for _ in $(seq 1 50); do
         break
     fi
     if ! kill -0 "$stub_pid" >/dev/null 2>&1; then
-        echo "Stub backend exited before it became reachable" >&2
-        cat "$stub_dir/backend.log" >&2
+        echo "Stub backend exited; port ${backend_port} is likely in use" >&2
         exit 1
     fi
     sleep 0.2
 done
 
-if ! curl -fsS --max-time 2 "$stub_url" >/dev/null 2>&1; then
+if ! kill -0 "$stub_pid" >/dev/null 2>&1; then
+    echo "Stub backend exited; port ${backend_port} is likely in use" >&2
+    exit 1
+fi
+
+stub_response=""
+if ! stub_response="$(curl -fsS --max-time 2 "$stub_url")"; then
     echo "Stub backend did not become reachable on port ${backend_port}" >&2
-    cat "$stub_dir/backend.log" >&2
+    exit 1
+fi
+if [[ "$stub_response" != "$expected" ]]; then
+    echo "Stub backend on port ${backend_port} did not return the expected payload" >&2
     exit 1
 fi
 
@@ -87,11 +110,14 @@ done
 
 if ! curl -fsS --max-time 2 "${proxy_url}/health" >/dev/null 2>&1; then
     echo "Web container did not become reachable on port ${frontend_port}" >&2
-    (cd "$web_dir" && docker compose logs --no-color) >&2 || true
     exit 1
 fi
 
-actual="$(curl -fsS --max-time 10 "${proxy_url}/api/config")"
+actual=""
+if ! actual="$(curl -fsS --max-time 10 "${proxy_url}/api/config")"; then
+    echo "GET /api/config through nginx failed" >&2
+    exit 1
+fi
 if [[ "$actual" != "$expected" ]]; then
     echo "Unexpected /api/config response through nginx:" >&2
     printf '%s\n' "$actual" >&2
@@ -100,8 +126,7 @@ fi
 
 if ! grep -Fq '"GET /config HTTP/1.1" 200' "$stub_dir/backend.log"; then
     echo "Nginx did not forward /api/config to the backend /config path" >&2
-    cat "$stub_dir/backend.log" >&2
     exit 1
 fi
 
-echo "Nginx proxy smoke test passed: /api/config -> ${FAUCET_API_ORIGIN}/config"
+echo "Nginx proxy smoke test passed: /api/config -> ${FAUCET_API_ORIGIN%/}/config"

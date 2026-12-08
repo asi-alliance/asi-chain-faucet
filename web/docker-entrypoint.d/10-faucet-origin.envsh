@@ -1,0 +1,21 @@
+#!/bin/sh
+# The official nginx entrypoint sources *.envsh files before rendering
+# templates. Supply the default, normalize the runtime upstream so a trailing
+# slash cannot produce // paths after nginx appends its own slash for the
+# /api/ location, and reject values nginx cannot proxy to.
+
+: "${FAUCET_API_ORIGIN:=http://host.docker.internal:40470}"
+
+while [ "${FAUCET_API_ORIGIN%/}" != "$FAUCET_API_ORIGIN" ]; do
+    FAUCET_API_ORIGIN="${FAUCET_API_ORIGIN%/}"
+done
+
+case "$FAUCET_API_ORIGIN" in
+    http://*|https://*) ;;
+    *)
+        echo "FAUCET_API_ORIGIN must be an absolute http:// or https:// URL" >&2
+        exit 1
+        ;;
+esac
+
+export FAUCET_API_ORIGIN
