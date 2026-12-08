@@ -11,7 +11,8 @@ Complete development guide for ASI Chain Faucet backend server.
 3. [Running the Server](#running-the-server)
 4. [Code Structure](#code-structure)
 5. [Building](#building)
-6. [Troubleshooting](#troubleshooting)
+6. [Dependency Audit](#dependency-audit)
+7. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -341,8 +342,79 @@ cargo build --release --target x86_64-unknown-linux-musl
 docker build -t asi-faucet-server:latest .
 ```
 
+---
 
+## Dependency Audit
 
+The backend audit checks the committed [Cargo.lock](Cargo.lock) against the
+[RustSec Advisory Database](https://rustsec.org/). CI runs it on pull requests
+and pushes to `dev` and `main`, weekly on a schedule, and on manual dispatch.
+The workflow is [.github/workflows/audit.yml](../.github/workflows/audit.yml).
+
+### Audit policy
+
+- **Vulnerabilities** always fail the audit. Do not add `--ignore` entries for
+  vulnerabilities.
+- **Unsound** advisories and **yanked** versions fail the audit through
+  `--deny unsound --deny yanked`.
+- **Unmaintained**, **notice** and other informational advisory kinds are
+  non-blocking. They are printed in CI and the JSON report is uploaded as the
+  `backend-dependency-audit` artifact. Every such finding must be listed below
+  with a retention rationale and an owner follow-up before the change that
+  introduces it is merged.
+- The audit scans the full committed lockfile, including build dependencies,
+  without filtering by target or features. This is intentionally conservative.
+- The RustSec database is fetched at run time, so new advisories are reported
+  without waiting for a dependency update. `cargo-audit` itself is pinned to
+  `0.23.0` in CI.
+
+The audit does not run compiled-binary scanning (`cargo audit bin`),
+license/source policy (`cargo-deny`), npm dependency checks under `web/`, or
+source code review. It covers Rust dependency advisories only.
+
+Run the same checks locally from `server`:
+
+```bash
+cargo install cargo-audit --version 0.23.0 --locked
+cargo audit --deny unsound --deny yanked
+# Optional machine-readable record:
+cargo audit --format json > backend-audit.json
+```
+
+### Reviewed baseline
+
+Last reviewed on 2026-12-08 against RustSec advisory database commit
+`35cac1c5054654c38bccc4e77818412dd03f1f3d`: **0 vulnerabilities, 0 unsound and
+0 yanked dependencies**. The following unmaintained warnings remain and are
+retained deliberately.
+
+| Dependency | Relationship | Advisory | Retention rationale and owner |
+| --- | --- | --- | --- |
+| `bincode 1.3.3` | Transitive through `crypto`, `heed-types`, `rholang`, `rspace_plus_plus` and `shared` in the node graph | [RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141) | `bincode` 1.x defines serialized node state and protocol payloads; 2.x and 3.x are incompatible format changes. Retain until `F1R3FLY-io/f1r3node-rust` migrates and node compatibility is verified. A faucet-side override would break shared serialization. |
+| `chrono 0.4.45` | Transitive through `node_cli`, `rspace_plus_plus` and `x509-certificate`; direct faucet use was replaced by `time` | [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) | No patched release exists. The remaining copy belongs to the client/node graph. Follow up with `F1R3FLY-io/rust-client` and `F1R3FLY-io/f1r3node-rust`; the faucet no longer imports `chrono`. |
+| `dotenv 0.15.0` | Transitive through `rholang`; direct faucet use was replaced by `dotenvy 0.15.7` | [RUSTSEC-2021-0141](https://rustsec.org/advisories/RUSTSEC-2021-0141) | `rholang` still loads it. Follow up with `F1R3FLY-io/f1r3node-rust`. Optional `.env` loading, environment precedence and a missing file are covered by tests in `src/config.rs`. |
+| `paste 1.0.15` | Transitive through `rholang` | [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436) | The proc macro is used by `rholang`; no patched release exists. Follow up with `F1R3FLY-io/f1r3node-rust`; do not replace it with an unverified fork in the faucet lockfile. |
+
+### Adopted maintenance changes
+
+| Change | Reason |
+| --- | --- |
+| `dotenv 0.15.0` to `dotenvy 0.15.7` | Removes the direct unmaintained dependency. Existing process environment variables keep precedence and a missing `.env` remains optional. |
+| `serde_json 1.0.154` to `1.0.157` | Fixes [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659). |
+| Direct `chrono` use to `time 0.3.55` | Removes direct use of an unmaintained crate (RUSTSEC-2026-0543) without adding a package that is not already in the dependency graph. Error timestamps remain RFC 3339. |
+
+### Reviewed but retained upgrade lines
+
+| Crate | Current | Newer line | Decision |
+| --- | --- | --- | --- |
+| `reqwest` | `0.12.28` | `0.13.5` | Retain. `node_cli 0.3.2` uses `reqwest 0.12`; upgrading only the direct line would link two HTTP/TLS stacks and change the default rustls provider and root handling. Revisit when the pinned client moves. |
+| `rand` | `0.9.5` | `0.10.4` | Retain. The client/node graph shares `rand 0.9.5`, and the faucet only uses it to select a validator. `0.10` renames APIs without a security benefit here. Revisit with the client. |
+| `num-bigint` | `0.4.8` | `0.5.1` | Retain. `node_cli::vault::parse_amount` returns `num-bigint 0.4` values; `0.5` would create two incompatible `BigUint` types and force string conversion. Revisit with the client so exact uint256 amounts stay covered. |
+
+Formatting, locked tests and the release build continue to cover exact amounts,
+eligibility ceilings, transfer signing and the client protocol path.
+
+---
 
 ## Troubleshooting
 

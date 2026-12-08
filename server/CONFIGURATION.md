@@ -47,9 +47,11 @@ uint256 precision. The client rejects a zero price or a maximum charge
 that exceeds uint256 before signing.
 Build with the committed `nightly-2026-02-09` toolchain and `Cargo.lock`.
 
-The backend reads environment variables and a `.env` file at startup. Monetary
-settings, required secrets and deploy parameters are validated before serving.
-Observer and validator connectivity is checked by actual requests.
+The backend reads environment variables and a `.env` file at startup. Process
+environment variables take precedence over values in `.env`, and a missing
+`.env` file is ignored. Monetary settings, required secrets and deploy
+parameters are validated before serving. Observer and validator connectivity is
+checked by actual requests.
 
 ---
 
