@@ -364,6 +364,7 @@ impl ClaimStore {
         ceiling: &BigUint,
     ) -> Result<String, ClaimError> {
         // The guard stays held across eligibility, preparation and submission.
+        let mut finalized_balance = None;
         if let Some(entry) = existing {
             let (reservation, history, refresh, expired) = match entry {
                 JournalEntry::PossiblySubmitted(reservation) => (
@@ -410,15 +411,15 @@ impl ClaimStore {
                 ClaimStatus::Finalized(block) => {
                     // Read finalized state at or beyond the canonical inclusion. An observer
                     // lagging finalization must never reopen the old eligibility window.
-                    let balance = node.balance(address, Some(&block)).await?;
-                    if !crate::config::is_eligible(&balance, ceiling)? {
-                        return Err(ClaimError::Ineligible);
-                    }
+                    finalized_balance = Some(node.balance(address, Some(&block)).await?);
                 }
                 ClaimStatus::Failed | ClaimStatus::Expired => {}
             }
         }
-        let balance = node.balance(address, None).await?;
+        let balance = match finalized_balance {
+            Some(balance) => balance,
+            None => node.balance(address, None).await?,
+        };
         if !crate::config::is_eligible(&balance, ceiling)? {
             return Err(ClaimError::Ineligible);
         }
@@ -943,6 +944,8 @@ mod tests {
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
         node.unavailable.store(false, Ordering::SeqCst);
         *node.finalized_balance.lock().unwrap() = "9".into();
+        // A second balance read would reject the claim at the ceiling.
+        *node.balance.lock().unwrap() = "10".into();
         assert_eq!(
             store
                 .claim(&node, "recipient", &amount(), &amount())
