@@ -209,13 +209,17 @@ src/
     ├── mod.rs
     ├── alerts.rs        # Mattermost notifications
     ├── claims.rs        # Durable per-recipient reservations
+    ├── metrics.rs       # Process-local claim metrics and log snapshots
     └── node_cli.rs      # Blockchain interaction service
 ```
 
 The faucet's `utils::tokens_to_units` is a local alias for
 `node_cli::vault::tokens_to_dust`. The Rust-client API keeps its original name.
 Reservations are persisted before submission and reconciled on a later claim;
-the backend does not poll them in the background.
+the backend does not poll them in the background. Overdue alerts and
+pending-age metrics are therefore evaluated on that reconciliation. Metrics are
+process-local, logged as changed snapshots at most once per minute, and never
+served from an HTTP endpoint.
 
 ### Adding New Endpoints
 

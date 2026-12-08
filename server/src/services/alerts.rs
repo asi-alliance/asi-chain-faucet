@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::services::claims::ReservationAlertSink;
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -7,6 +8,8 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const SERVICE_NAME: &str = "asi-faucet";
+const RECOVERY_GUIDE: &str =
+    "server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation";
 
 /// The only events that raise an alert. Throttling is keyed on this enum, so a
 /// storm of failures of the same kind collapses into a single message.
@@ -15,6 +18,7 @@ pub enum AlertKind {
     NoReachableNodes,
     TransferDeployFailed,
     DeployFailed,
+    PendingClaimOverdue,
 }
 
 impl AlertKind {
@@ -23,6 +27,7 @@ impl AlertKind {
             AlertKind::NoReachableNodes => "No reachable nodes",
             AlertKind::TransferDeployFailed => "Transfer deploy failed",
             AlertKind::DeployFailed => "Deploy failed",
+            AlertKind::PendingClaimOverdue => "Pending claim overdue",
         }
     }
 }
@@ -139,19 +144,25 @@ impl AlertService {
     /// Returns the number of repeats suppressed since the last delivery, or
     /// `None` when this alert falls inside the throttle window.
     fn reserve_slot(&self, kind: AlertKind) -> Option<u32> {
+        self.reserve_slot_at(kind, Instant::now())
+    }
+
+    fn reserve_slot_at(&self, kind: AlertKind, now: Instant) -> Option<u32> {
         let mut throttle = self
             .throttle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         match throttle.get_mut(&kind) {
-            Some(state) if state.last_sent.elapsed() < self.throttle_window => {
+            Some(state)
+                if now.saturating_duration_since(state.last_sent) < self.throttle_window =>
+            {
                 state.suppressed = state.suppressed.saturating_add(1);
                 None
             }
             Some(state) => {
                 let suppressed = state.suppressed;
-                state.last_sent = Instant::now();
+                state.last_sent = now;
                 state.suppressed = 0;
                 Some(suppressed)
             }
@@ -159,7 +170,7 @@ impl AlertService {
                 throttle.insert(
                     kind,
                     ThrottleState {
-                        last_sent: Instant::now(),
+                        last_sent: now,
                         suppressed: 0,
                     },
                 );
@@ -211,5 +222,112 @@ impl AlertService {
             }
             Ok(Ok(_)) => {}
         }
+    }
+}
+
+impl ReservationAlertSink for AlertService {
+    fn pending_overdue(self: Arc<Self>, deploy_id: &str, age: Duration, threshold: Duration) {
+        // `notify` applies the per-kind throttle, so a retried claim that stays
+        // overdue does not repeat the webhook message inside the window.
+        self.notify(
+            AlertEvent::new(
+                AlertKind::PendingClaimOverdue,
+                format!(
+                    "Pending reservation exceeded the {}s overdue threshold and remains reserved",
+                    threshold.as_secs()
+                ),
+            )
+            .with_context("deploy_id", deploy_id)
+            .with_context("age_seconds", age.as_secs().to_string())
+            .with_context("overdue_threshold_seconds", threshold.as_secs().to_string())
+            .with_context(
+                "action",
+                "Inspect the claim journal and follow the manual recovery guide",
+            )
+            .with_context("recovery_guide", RECOVERY_GUIDE),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(throttle_window: Duration) -> AlertService {
+        AlertService {
+            enabled: true,
+            webhook_url: None,
+            channel: None,
+            username: None,
+            environment: "test".into(),
+            throttle_window,
+            request_timeout: Duration::from_secs(1),
+            client: Client::new(),
+            throttle: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn repeated_overdue_alerts_are_suppressed_per_kind_and_report_the_count() {
+        let service = service(Duration::from_secs(300));
+        let start = Instant::now();
+
+        assert_eq!(
+            service.reserve_slot_at(AlertKind::PendingClaimOverdue, start),
+            Some(0)
+        );
+        assert_eq!(
+            service.reserve_slot_at(
+                AlertKind::PendingClaimOverdue,
+                start + Duration::from_secs(10)
+            ),
+            None
+        );
+        assert_eq!(
+            service.reserve_slot_at(
+                AlertKind::PendingClaimOverdue,
+                start + Duration::from_secs(20)
+            ),
+            None
+        );
+        // Another event kind is not suppressed by the overdue window.
+        assert_eq!(
+            service.reserve_slot_at(AlertKind::DeployFailed, start),
+            Some(0)
+        );
+        // The first message after the window reports both suppressed repeats.
+        assert_eq!(
+            service.reserve_slot_at(
+                AlertKind::PendingClaimOverdue,
+                start + Duration::from_secs(301)
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            service.reserve_slot_at(
+                AlertKind::PendingClaimOverdue,
+                start + Duration::from_secs(302)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn overdue_alert_message_carries_the_recovery_guide_without_secrets() {
+        let service = service(Duration::from_secs(300));
+        let event = AlertEvent::new(
+            AlertKind::PendingClaimOverdue,
+            "Pending reservation exceeded the 90s overdue threshold and remains reserved",
+        )
+        .with_context("deploy_id", "deploy1")
+        .with_context("age_seconds", "120")
+        .with_context("overdue_threshold_seconds", "90")
+        .with_context("recovery_guide", RECOVERY_GUIDE);
+        let message = service.format_message(&event, 0);
+        assert!(message.contains("Pending claim overdue"));
+        assert!(message.contains("deploy1"));
+        assert!(message.contains("120"));
+        assert!(message.contains(RECOVERY_GUIDE));
+        assert!(!message.contains("***"));
     }
 }

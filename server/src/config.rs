@@ -35,6 +35,9 @@ pub struct AppConfig {
     pub claims_directory: std::path::PathBuf,
     pub network_id: String,
     pub expected_shard_id: Option<String>,
+    /// Age at which a pending reservation raises an overdue alert. Elapsed
+    /// time never releases the reservation.
+    pub claim_overdue_sec: u64,
 
     pub node_sockets: Vec<NodeSocket>,
     /// `host:http_port` list, rendered once at startup for alert context.
@@ -96,6 +99,7 @@ impl AppConfig {
                 .into(),
             network_id: env::var("FAUCET_NETWORK_ID").unwrap_or_else(|_| "default".into()),
             expected_shard_id: Self::parse_env_non_empty("FAUCET_SHARD_ID"),
+            claim_overdue_sec: Self::parse_env_or("FAUCET_CLAIM_OVERDUE_SEC", 1800),
 
             node_sockets,
             node_hosts_display,
@@ -214,6 +218,7 @@ impl AppConfig {
             self.deploy_check_interval_sec > 0 && self.deploy_phlo_limit > 0,
             "Deploy check interval and phlo limit must be positive"
         );
+        validate_claim_overdue_sec(self.claim_overdue_sec)?;
         anyhow::ensure!(
             !self.alerts_enabled || self.mattermost_webhook_url.is_some(),
             "MATTERMOST_WEBHOOK_URL environment variable is required when ALERTS_ENABLED=true"
@@ -252,6 +257,14 @@ fn validate_faucet_amounts(
     anyhow::ensure!(
         *ceiling != num_bigint::BigUint::default(),
         "FAUCET_MAX_BALANCE must be greater than 0"
+    );
+    Ok(())
+}
+
+fn validate_claim_overdue_sec(seconds: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        seconds > 0,
+        "FAUCET_CLAIM_OVERDUE_SEC must be greater than 0"
     );
     Ok(())
 }
@@ -295,6 +308,13 @@ mod amount_tests {
         }
         let overflow = (num_bigint::BigUint::from(1u32) << 256usize).to_string();
         assert!(super::parse_faucet_amounts(&overflow, "20000", 18).is_err());
+    }
+
+    #[test]
+    fn overdue_threshold_must_be_positive() {
+        assert!(super::validate_claim_overdue_sec(1).is_ok());
+        assert!(super::validate_claim_overdue_sec(1800).is_ok());
+        assert!(super::validate_claim_overdue_sec(0).is_err());
     }
 
     #[test]

@@ -54,7 +54,11 @@ pub async fn deploy_info_handler(
     State(state): State<AppState>,
     Path(deploy_id): Path<String>,
 ) -> ApiResult<DeployStatusResponse> {
-    let node_cli_service = NodeCliService::new(state.config.clone(), state.alerts.clone());
+    let node_cli_service = NodeCliService::new(
+        state.config.clone(),
+        state.alerts.clone(),
+        state.metrics.clone(),
+    );
 
     if !validate_deploy_id(&deploy_id) {
         return Err((

@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::services::alerts::{AlertEvent, AlertKind, AlertService};
+use crate::services::metrics::Metrics;
 use crate::utils::choose_random_node;
 use anyhow::{Context, Result};
 use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
@@ -16,6 +17,7 @@ use tracing::{error, warn};
 pub struct NodeCliService {
     config: AppConfig,
     alerts: Arc<AlertService>,
+    metrics: Arc<Metrics>,
 }
 
 /// Stable names used by the queue on its public API.
@@ -214,8 +216,12 @@ pub struct DeployInfo {
 }
 
 impl NodeCliService {
-    pub fn new(config: AppConfig, alerts: Arc<AlertService>) -> Self {
-        Self { config, alerts }
+    pub fn new(config: AppConfig, alerts: Arc<AlertService>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            config,
+            alerts,
+            metrics,
+        }
     }
 
     async fn finalization_status(&self, id: &str) -> Result<DeployFinalizationStatus> {
@@ -552,6 +558,7 @@ impl NodeCliService {
             .unwrap_or_else(|| "Deploy execution errored".to_string());
 
         error!("FAUCET: Deploy {} failed: {}", id, reason);
+        self.metrics.record_deploy_failure();
         self.alerts.notify(
             AlertEvent::new(AlertKind::DeployFailed, reason)
                 .with_context("deploy_id", id)
@@ -576,6 +583,7 @@ impl NodeCliService {
             "FAUCET: Deploy {} ended in state {}: {}",
             id, status.state, reason
         );
+        self.metrics.record_deploy_failure();
         self.alerts.notify(
             AlertEvent::new(AlertKind::DeployFailed, reason)
                 .with_context("deploy_id", id)
@@ -683,6 +691,7 @@ impl crate::services::claims::ClaimNode for NodeCliService {
                     Some(node_cli::Error::DeployAdmissionRefused { reason, .. })
                         if temporary_admission_refusal(*reason)
                 ) {
+                    self.metrics.record_deploy_submission_failure();
                     self.alerts.notify(
                         AlertEvent::new(AlertKind::TransferDeployFailed, format!("{error:#}"))
                             .with_context("deploy_id", deploy.id()),
@@ -754,6 +763,16 @@ mod claim_tests {
             "minPhloPrice": "1", "nativeTokenDecimals": 18,
             "isReady": true, "isValidator": true, "isReadOnly": false
         })
+    }
+
+    #[test]
+    fn deploy_failure_alerts_increment_the_deploy_failure_metric() {
+        let mut config = AppConfig::from_env().unwrap();
+        config.alerts_enabled = false;
+        let metrics = Arc::new(Metrics::new());
+        let node = NodeCliService::new(config.clone(), AlertService::new(&config), metrics.clone());
+        node.alert_deploy_error("deploy1", "Failed", &Some("out of phlo".into()));
+        assert_eq!(metrics.snapshot().deploy_failures_total, 1);
     }
 
     #[test]
@@ -938,7 +957,11 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.node_sockets = nodes.iter().map(|node| node.socket.clone()).collect();
         config.alerts_enabled = false;
-        NodeCliService::new(config.clone(), AlertService::new(&config))
+        NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        )
     }
 
     #[tokio::test]
@@ -1157,7 +1180,11 @@ mod claim_tests {
         config.mattermost_webhook_url = Some(crate::config::Secret::new(format!(
             "http://127.0.0.1:{port}/alerts"
         )));
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         let id = "a".repeat(64);
         assert!(matches!(
             ClaimNode::status(&node, &id).await.unwrap(),
@@ -1215,11 +1242,13 @@ mod claim_tests {
         )
         .unwrap();
         std::fs::write(&path, &legacy).unwrap();
+        let metrics = node.metrics.clone();
         let (port, faucet) = serve(crate::api::create_router(crate::AppState {
             config: node.config,
             alerts: node.alerts,
             claims: Arc::new(claims),
             start_time: std::time::Instant::now(),
+            metrics,
         }))
         .await;
         let response = reqwest::Client::new()
@@ -1581,7 +1610,11 @@ mod claim_tests {
         config.mattermost_webhook_url = Some(crate::config::Secret::new(format!(
             "http://127.0.0.1:{port}/alerts"
         )));
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         let id = "a".repeat(128);
         assert!(
             matches!(ClaimNode::status(&node, &id).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
@@ -1609,7 +1642,11 @@ mod claim_tests {
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
         config.alerts_enabled = false;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         assert!(
             matches!(ClaimNode::status(&node, &"a".repeat(128)).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
         );
@@ -1630,7 +1667,11 @@ mod claim_tests {
         config.observer_http_port = port;
         config.observer_grpc_host = Some("127.0.0.1".into());
         config.observer_grpc_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         assert_eq!(
             node.get_balance("1111222222222222222222222222222222222222")
                 .await
@@ -1670,7 +1711,11 @@ mod claim_tests {
             // The HTTP listener is bound only to 127.0.0.1.
             config.observer_grpc_host = Some("127.0.0.2".into());
             config.observer_grpc_port = port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+            let node = NodeCliService::new(
+                config.clone(),
+                AlertService::new(&config),
+                Arc::new(Metrics::new()),
+            );
             assert_eq!(node.get_balance(ADDRESS).await.ok().as_deref(), expected);
             assert_eq!(
                 ClaimNode::balance(&node, ADDRESS, None)
@@ -1713,7 +1758,11 @@ mod claim_tests {
             config.observer_grpc_host = None;
             config.observer_http_port = http_port;
             config.observer_grpc_port = grpc_port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+            let node = NodeCliService::new(
+                config.clone(),
+                AlertService::new(&config),
+                Arc::new(Metrics::new()),
+            );
             let result = node.get_balance(address).await;
             if fallback {
                 assert_eq!(result.unwrap(), "7");
@@ -1752,7 +1801,11 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         let address = "1111222222222222222222222222222222222222";
         assert!(ClaimNode::balance(&node, address, Some("abcd"))
             .await
@@ -1779,7 +1832,11 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         let error = ClaimNode::status(&node, "abcd").await.err().unwrap();
         assert!(error.to_string().contains("HTTP 404"));
         assert!(error
@@ -1805,7 +1862,11 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        );
         assert!(matches!(
             ClaimNode::status(&node, &"a".repeat(64)).await.unwrap(),
             ClaimStatus::Pending
@@ -1832,7 +1893,11 @@ mod claim_tests {
             let mut config = AppConfig::from_env().unwrap();
             config.observer_host = "127.0.0.1".into();
             config.observer_http_port = port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+            let node = NodeCliService::new(
+                config.clone(),
+                AlertService::new(&config),
+                Arc::new(Metrics::new()),
+            );
             assert!(ClaimNode::status(&node, &"a".repeat(64)).await.is_err());
             server.abort();
         }

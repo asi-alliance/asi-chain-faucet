@@ -27,7 +27,11 @@ pub async fn transfer_handler(
         )
             .into_response()
     })?;
-    let node = NodeCliService::new(state.config.clone(), state.alerts.clone());
+    let node = NodeCliService::new(
+        state.config.clone(),
+        state.alerts.clone(),
+        state.metrics.clone(),
+    );
     let deploy_id = state
         .claims
         .claim(

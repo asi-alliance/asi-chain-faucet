@@ -52,7 +52,8 @@ The ASI Chain Faucet consists of two main components working together to provide
 - **Address Validation** - Validates ASI address format before processing requests
 - **Multi-Node Support** - Selects a reachable validator for submission; balance and finalization queries use the observer
 - **CORS Enabled** - Full CORS support for cross-origin requests from the web interface
-- **Critical Error Alerts** - Optional Mattermost notifications for unreachable validators, submission errors and deploy failures, with per-event-type throttling
+- **Critical Error Alerts** - Optional Mattermost notifications for unreachable validators, submission errors, deploy failures and overdue pending claims, with per-event-type throttling
+- **Claim Metrics** - Process-local pending-age and deploy-failure gauges/counters logged as changed snapshots; no public metrics endpoint
 
 ---
 
@@ -113,7 +114,9 @@ The observer must serve `/api/balance/{address}` and
 as an error when querying deploy status. Preserve `FAUCET_CLAIMS_DIR` and
 `FAUCET_NETWORK_ID` across upgrades. Follow the
 [reservation recovery procedure](server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
-before changing any journal files.
+before changing any journal files. `FAUCET_CLAIM_OVERDUE_SEC` (default 1800
+seconds) controls when a retried pending claim raises an alert; existing
+journals are aged from their file time and need no migration.
 
 ### Running the Frontend
 
