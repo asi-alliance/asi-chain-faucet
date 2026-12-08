@@ -7,7 +7,7 @@ import {
     SUCCESS_SCREEN_TIMEOUT,
 } from "./meta";
 import "./style.css";
-import { getCaptchaFetch } from "@utils/captchaFetch";
+import { CaptchaCancelledError, getCaptchaFetch } from "@utils/captchaFetch";
 
 enum FeedbackCategory {
     QUESTION = "question",
@@ -134,6 +134,9 @@ const FeedbackForm = (): ReactElement => {
             setIsFormDisplayed(false);
             await showAlert();
         } catch (error) {
+            if (error instanceof CaptchaCancelledError) {
+                return;
+            }
             console.error("Error on feedback request:", error);
             setIsRequestErrored(true);
         } finally {
