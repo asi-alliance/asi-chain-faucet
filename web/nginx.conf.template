@@ -32,8 +32,11 @@ server {
     }
 
     # Same-origin backend access for browsers outside this server.
+    # The nginx entrypoint renders this template at container start and
+    # replaces FAUCET_API_ORIGIN with the runtime value. Keep the origin
+    # free of a trailing slash; the trailing slash below strips /api/.
     location /api/ {
-        proxy_pass http://host.docker.internal:40470/;
+        proxy_pass ${FAUCET_API_ORIGIN}/;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
