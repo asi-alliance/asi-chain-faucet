@@ -63,13 +63,16 @@ fi
 
 expected='{"eligibility_policy":"strict_pre_claim_threshold","native_token_decimals":18,"faucet_amount":"10000000000000000000000","eligibility_ceiling":"20000000000000000000000"}'
 printf '%s' "$expected" > "$stub_dir/config"
+# Use a separate readiness path so the final /config assertion can only match
+# the request forwarded by nginx, not this script's own probe.
+printf 'ready' > "$stub_dir/ready"
 
 # Bind to all host interfaces so the Docker Linux host gateway can reach it.
 "$python_bin" -m http.server "$backend_port" --bind 0.0.0.0 --directory "$stub_dir" \
     >"$stub_dir/backend.log" 2>&1 &
 stub_pid=$!
 
-stub_url="http://127.0.0.1:${backend_port}/config"
+stub_url="http://127.0.0.1:${backend_port}/ready"
 for _ in $(seq 1 50); do
     if curl -fsS --max-time 2 "$stub_url" >/dev/null 2>&1; then
         break
@@ -91,8 +94,8 @@ if ! stub_response="$(curl -fsS --max-time 2 "$stub_url")"; then
     echo "Stub backend did not become reachable on port ${backend_port}" >&2
     exit 1
 fi
-if [[ "$stub_response" != "$expected" ]]; then
-    echo "Stub backend on port ${backend_port} did not return the expected payload" >&2
+if [[ "$stub_response" != "ready" ]]; then
+    echo "Stub backend on port ${backend_port} did not return the expected readiness payload" >&2
     exit 1
 fi
 
