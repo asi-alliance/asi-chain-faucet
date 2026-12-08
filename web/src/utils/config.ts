@@ -8,10 +8,9 @@ const DEPLOY_ID_MAXIMUM_LENGTH: number = 160;
 const ADDRESS_ALPHABET_REGEX: RegExp = /^[a-zA-Z0-9]+$/;
 const DEPLOY_ID_ALPHABET_REGEX: RegExp = /^[a-zA-Z0-9]+$/;
 
-const FEEDBACK_FORM_URL: string = (
-    (import.meta.env.VITE_FEEDBACK_FORM_URL || "").trim() ||
-    "http://localhost:3001"
-).replace(/\/+$/, "");
+const FEEDBACK_FORM_URL: string = (import.meta.env.VITE_FEEDBACK_FORM_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
 
 const USER_GUIDE_URL: string = (
     (import.meta.env.VITE_USER_GUIDE_URL || "").trim() ||
@@ -21,14 +20,6 @@ const USER_GUIDE_URL: string = (
 const BASE_URL: string = (
     (import.meta.env.VITE_BASE_URL || "").trim() || "http://localhost:3001"
 ).replace(/\/+$/, "");
-
-const FAUCET_BALANCE_LIMIT: number = Number(
-    (import.meta.env.VITE_FAUCET_BALANCE_LIMIT || "").trim() || "20000",
-);
-
-const REV_DECIMALS: number = Number(
-    (import.meta.env.VITE_TOKEN_DECIMALS || "").trim() || "9",
-);
 
 const parsedMaxPollsMinutes: number = Number(
     (import.meta.env.VITE_MAX_POLLS_MINUTES_COUNT || "").trim() || "15",
@@ -54,11 +45,9 @@ const DEPLOY_ID_VALIDATION_CONFIG: IInputWithValidationConfig = {
 
 export {
     BASE_URL,
-    FAUCET_BALANCE_LIMIT,
     ADDRESS_VALIDATION_CONFIG,
     DEPLOY_ID_VALIDATION_CONFIG,
     FEEDBACK_FORM_URL,
     USER_GUIDE_URL,
-    REV_DECIMALS,
     MAX_POLLS_MINUTES_COUNT,
 };

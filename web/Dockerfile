@@ -1,11 +1,14 @@
 # ---------- Build stage ----------
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 COPY . .
+
+ARG VITE_BASE_URL=/api
+ENV VITE_BASE_URL=${VITE_BASE_URL}
 
 RUN npm run build
 

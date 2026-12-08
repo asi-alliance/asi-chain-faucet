@@ -6,9 +6,9 @@ use crate::{
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::Json,
+    response::{IntoResponse, Json},
 };
-use node_cli::commands::validate_address;
+use node_cli::vault::validate_address;
 use tracing::{error, info};
 
 pub async fn balance_handler(
@@ -20,18 +20,19 @@ pub async fn balance_handler(
     validate_address(&address).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::validation_error(e.to_string().as_str())),
+            Json(ErrorResponse::validation_error(&e.to_string())),
         )
+            .into_response()
     })?;
 
-    let node_cli_service = NodeCliService::new(state.config.clone());
+    let node_cli_service = NodeCliService::new(state.config.clone(), state.alerts.clone());
     match node_cli_service.get_balance(&address).await {
         Ok(balance) => {
             info!(
                 "FAUCET: Balance retrieval successful for {}: {}",
                 address, balance
             );
-            Ok(Json(BalanceResponse { balance: balance }))
+            Ok(Json(BalanceResponse { balance }))
         }
         Err(e) => {
             error!("FAUCET: Balance retrieval failed: {}", e);
@@ -41,7 +42,8 @@ pub async fn balance_handler(
                     "FAUCET: Balance retrieval failed".to_string(),
                     Some(e.to_string()),
                 )),
-            ))
+            )
+                .into_response())
         }
     }
 }

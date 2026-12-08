@@ -1,6 +1,6 @@
 # ASI Faucet Backend Server
 
-Rust-based REST API service for distributing test ASI tokens on ASI blockchain. Built with Axum framework and integrated with ASI blockchain nodes through the Rust CLI client.
+Rust-based REST API service for distributing test ASI tokens on ASI blockchain. Built with Axum framework and interacts directly with ASI blockchain nodes via HTTP and gRPC APIs.
 
 For complete project documentation, see the [main README](../README.md) in the root directory.
 
@@ -19,23 +19,22 @@ For complete project documentation, see the [main README](../README.md) in the r
 
 ### Prerequisites
 
-- Rust 1.77 or higher
+- Rust nightly selected by [rust-toolchain.toml](rust-toolchain.toml)
 - Protocol Buffers Compiler: `apt install protobuf-compiler`
-- Make and Perl: `apt install make perl`
 
 ### Setup
 
-1. **Initialize submodules:**
+1. **Fetch dependencies:**
 
    ```bash
-   git submodule init
-   git submodule update
+   cargo fetch --locked
    ```
 
-   Keep `rust-client` submodule up-to-dated by running:
-   ```bash
-   git submodule update --init --remote -- server/rust-client 
-   ```
+   The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
+   at the revision in [Cargo.toml](Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+   Cargo fetches the client automatically.
+   [Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
+   Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
 
 2. **Configure environment:**
 
@@ -52,6 +51,24 @@ For complete project documentation, see the [main README](../README.md) in the r
 
 The server starts on `http://0.0.0.0:40470` by default (from .env.example).
 
+### Upgrading an existing installation
+
+Set `FAUCET_AMOUNT=10000` and `FAUCET_MAX_BALANCE=20000` explicitly in the
+deployment configuration. Both use ASI tokens: the former atomic example
+`FAUCET_AMOUNT=1000000000000` now means one trillion ASI, and the old ceiling
+example `2000000000000` also means whole ASI. Explicitly set
+`FAUCET_TOKEN_DECIMALS` to the chain's actual precision; its default changed
+from 8 to 18, affecting deployments that set only `FAUCET_AMOUNT` as well.
+Review all three values together and check the effective ASI and atomic
+amounts in startup logs.
+
+The observer must serve `/api/balance/{address}` and
+`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
+as an error when querying deploy status. Keep
+`FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
+[inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
+for claims that remain pending.
+
 ---
 
 ## Architecture
@@ -62,7 +79,7 @@ The server starts on `http://0.0.0.0:40470` by default (from .env.example).
 src/
 ├── main.rs              # Entry point, logging setup
 ├── config.rs            # Configuration management
-├── utils.rs             # Utility functions
+├── utils.rs             # Node selection, validation
 │
 ├── core/                # Application core
 │   ├── mod.rs
@@ -81,7 +98,9 @@ src/
 │
 └── services/            # Business logic
     ├── mod.rs
-    └── node_cli.rs      # Blockchain interaction
+    ├── alerts.rs        # Mattermost notifications
+    ├── claims.rs        # Durable per-recipient reservations
+    └── node_cli.rs      # Blockchain interaction service
 ```
 
 ### Request Flow
@@ -97,12 +116,14 @@ src/
 - Multiple nodes for load balancing
 - Random selection per request
 - Configured via NODE_HOSTS, NODE_GRPC_PORTS, NODE_HTTP_PORTS
+- Signed deploy submission via gRPC `do_deploy`
 
 **Read-Only Observer Node** (read operations):
 - Balance queries and status checks
-- Default gRPC port: 40452, HTTP port: 40453
-- Configured via READONLY_HOST, READONLY_GRPC_PORT, READONLY_HTTP_PORT
-- Consistent read performance
+- Default HTTP port: 40453
+- Configure `OBSERVER_HOST`, `OBSERVER_GRPC_PORT` and `OBSERVER_HTTP_PORT`. Set `OBSERVER_GRPC_HOST` when the HTTP host is a load balancer and gRPC uses a direct observer.
+- Initial balance reads use gRPC, with one finalized HTTP balance read on transport or service unavailability. Claim reconciliation verifies the inclusion block and finalized height over HTTP.
+- Deploy status via `GET /api/deploy-finalization-status/{id}` (HTTP)
 
 ---
 
@@ -117,6 +138,7 @@ src/
 ### Quick Reference
 
 **API Endpoints:**
+- `GET /config` - Public precision, atomic amounts and eligibility policy
 - `POST /transfer` - Send tokens to address
 - `GET /balance/:address` - Query address balance
 - `GET /deploy/:deploy_id` - Check transaction status
@@ -127,12 +149,17 @@ PRIVATE_KEY=<required>
 NODE_HOSTS=["192.168.1.10","192.168.1.11"]  # IP/hostname without port
 NODE_GRPC_PORTS=[40412,40422]
 NODE_HTTP_PORTS=[40413,40423]
-READONLY_HOST=localhost        # default: localhost
-READONLY_GRPC_PORT=40452       # default: 40452
-READONLY_HTTP_PORT=40453       # default: 40453
+OBSERVER_HOST=localhost        # default: localhost
+OBSERVER_GRPC_PORT=40452
+OBSERVER_HTTP_PORT=40453       # default: 40453
+ALERTS_ENABLED=false           # default: false
+MATTERMOST_WEBHOOK_URL=        # required when ALERTS_ENABLED=true
+ALERT_ENVIRONMENT=unknown      # environment label shown in alerts
 ```
 
-**Important:** The backend uses 10^8 as the token decimal conversion factor (hardcoded). Frontend should use `VITE_TOKEN_DECIMALS=8` to match.
+**Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable or a transfer or deploy fails. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list and webhook setup.
+
+**Token precision:** Set `FAUCET_TOKEN_DECIMALS` to the chain's actual precision (default 18). The frontend reads precision and exact atomic limits from the backend's `/config` endpoint.
 
 **Development:**
 ```bash

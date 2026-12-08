@@ -38,7 +38,7 @@ ASI Chain Faucet is a production-ready service that enables developers and users
 
 The ASI Chain Faucet consists of two main components working together to provide a seamless token distribution experience:
 
-**Backend Server** - A Rust-based REST API service built with Axum that handles token transfers, balance checks, and transaction status queries. The server integrates with ASI blockchain nodes through the Rust CLI client, providing reliable interaction with the blockchain network.
+**Backend Server** - A Rust-based REST API service built with Axum that handles token transfers, balance checks, and transaction status queries. The server interacts directly with ASI blockchain nodes via HTTP and gRPC APIs, providing reliable interaction with the blockchain network.
 
 **Frontend Application** - A React-based web interface that allows users to request tokens by entering their ASI address, check their current balance, and track the status of their token transfer transactions in real-time.
 
@@ -47,11 +47,12 @@ The ASI Chain Faucet consists of two main components working together to provide
 ## Key Features
 
 - **Token Distribution** - Send a configured amount of test ASI tokens to valid testnet addresses
-- **Balance Validation** - Automatically checks recipient balance before transfer to prevent exceeding the faucet limit
+- **Balance Validation** - Requires the recipient's pre-claim balance to be strictly below the eligibility ceiling
 - **Transaction Tracking** - Monitor the status of token transfers using deploy IDs
 - **Address Validation** - Validates ASI address format before processing requests
-- **Multi-Node Support** - Load balances requests across multiple validator nodes for reliability
+- **Multi-Node Support** - Selects a reachable validator for submission; balance and finalization queries use the observer
 - **CORS Enabled** - Full CORS support for cross-origin requests from the web interface
+- **Critical Error Alerts** - Optional Mattermost notifications for unreachable validators, submission errors and deploy failures, with per-event-type throttling
 
 ---
 
@@ -60,20 +61,31 @@ The ASI Chain Faucet consists of two main components working together to provide
 ### Prerequisites
 
 **Backend:**
-- Rust 1.77 or higher
+- Rust nightly selected by [server/rust-toolchain.toml](server/rust-toolchain.toml)
 - Protocol Buffers Compiler
 - Make and Perl
 
 **Frontend:**
-- Node.js 18.x or higher
+- Node.js 24.x
 - npm 9.x or higher
 
 ### Running the Backend
 
+The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
+at the revision in [Cargo.toml](server/Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+Cargo fetches the client automatically.
+[Cargo.lock](server/Cargo.lock) records the exact client and node protocol revisions.
+Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
+
+This revision supplies the exact-integer API decoding and phlo-price signing
+required by the target node. It also reads queue capacity causes from gRPC metadata.
+
 ```bash
-# Clone with submodules
-git clone --recursive https://github.com/asi-alliance/asi-chain-faucet.git
-cd asi-chain-faucet/server
+# Clone the repository
+git clone https://github.com/asi-alliance/asi-chain-faucet.git
+cd asi-chain-faucet
+
+cd server
 
 # Configure environment
 cp .env.example .env
@@ -85,20 +97,37 @@ cargo run --release
 
 Server starts on `http://0.0.0.0:40470` by default (from .env.example).
 
+### Upgrading an existing backend
+
+Before restarting, explicitly set `FAUCET_AMOUNT=10000` and
+`FAUCET_MAX_BALANCE=20000` in the existing deployment configuration. Both now
+use ASI tokens. The old atomic `FAUCET_AMOUNT=1000000000000` would request
+one trillion ASI; the old example ceiling `2000000000000` also means whole
+ASI. The default `FAUCET_TOKEN_DECIMALS` has changed from 8 to 18: explicitly
+set it to the actual chain precision, even if the deployment previously set
+only `FAUCET_AMOUNT`. Review all three settings together. Startup logs show
+the effective amount and ceiling in ASI and atomic units.
+
+The observer must serve `/api/balance/{address}` and
+`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
+as an error when querying deploy status. Preserve `FAUCET_CLAIMS_DIR` and
+`FAUCET_NETWORK_ID` across upgrades. Follow the
+[reservation recovery procedure](server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
+before changing any journal files.
+
 ### Running the Frontend
 
 ```bash
 cd ../web
 
 # Install dependencies
-npm install
+npm ci
 
 # Configure environment
 # Create .env file with:
 # VITE_BASE_URL=http://localhost:40470  # Default is http://localhost:3001 if not set
 # VITE_USER_GUIDE_URL=https://docs.asichain.io/faucet/usage  # User guide link opened from the help icon
-# VITE_FAUCET_BALANCE_LIMIT=20000
-# VITE_TOKEN_DECIMALS=8
+# Amount precision and eligibility come from the backend's GET /config endpoint.
 # VITE_MAX_POLLS_MINUTES_COUNT=15  # How long the UI polls transfer status before giving up, in minutes (default is 15)
 
 # Start development server
@@ -106,6 +135,20 @@ npm run dev
 ```
 
 Frontend available at `http://localhost:5173`.
+
+### Running the Frontend in Docker
+
+The image builds with `VITE_BASE_URL=/api`, which takes precedence over a value
+in `web/.env`. Nginx forwards `/api/` to `http://host.docker.internal:40470/`.
+Run the backend with `SERVER_HOST=0.0.0.0` and `SERVER_PORT=40470` for this
+configuration. The web Compose service sets
+`extra_hosts: ["host.docker.internal:host-gateway"]` so the container can reach
+the host on Linux.
+
+From the `web/` directory, run `docker compose up --build -d`; the frontend is
+then available at `http://localhost:3000`. `nginx.conf.template` is copied as a
+static config, without environment substitution. Changing the proxy's backend
+host or port requires editing that file and rebuilding the image.
 
 ---
 
@@ -120,7 +163,6 @@ asi-chain-faucet/
 │   │   ├── services/          # Business logic (blockchain interaction)
 │   │   ├── config.rs          # Configuration management
 │   │   └── main.rs            # Application entry point
-│   ├── rust-client/           # Forked F1r3fly node CLI (submodule)
 │   ├── Cargo.toml             # Rust dependencies
 │   ├── Dockerfile             # Backend container image
 │   ├── docker-compose.yml     # Backend deployment
@@ -205,17 +247,18 @@ asi-chain-faucet/
 ### Technology Stack
 
 **Backend:**
-- Rust 1.77 - Systems programming language
-- Axum 0.7 - Modern async web framework
+- Rust - Repository-pinned nightly toolchain
+- Axum 0.8 - Modern async web framework
 - Tokio 1.0 - Asynchronous runtime
-- Tower-HTTP 0.5 - HTTP middleware
-- node_cli - Forked F1r3fly CLI for blockchain interaction
+- Tower-HTTP 0.7 - HTTP middleware
+- secp256k1 + blake2 - Cryptographic signing
+- f1r3fly-models - Protobuf types for deploy signing
 
 **Frontend:**
-- React 19.1 - UI framework
-- TypeScript 5.7 - Type-safe JavaScript
-- Vite 6.2 - Fast build tool
-- Redux Toolkit 2.6 - State management
+- React 19.3 - UI framework
+- TypeScript 5.9 - Type-safe JavaScript
+- Vite 6.4 - Fast build tool
+- Redux Toolkit 2.14 - State management
 
 **Infrastructure:**
 - Docker - Containerization
@@ -232,7 +275,7 @@ See [server/Cargo.toml](server/Cargo.toml) and [web/package.json](web/package.js
 **[server/README.md](server/README.md)** - Backend overview, quick start, architecture, and navigation
 
 **[server/API.md](server/API.md)** - Complete API reference
-- All endpoints (POST /transfer, GET /balance, GET /deploy)
+- All endpoints (GET /config, POST /transfer, GET /balance, GET /deploy)
 - Request/response formats
 - Error codes and handling
 - CORS configuration
@@ -252,6 +295,28 @@ See [server/Cargo.toml](server/Cargo.toml) and [web/package.json](web/package.js
 - Building
 - Troubleshooting common issues
 
+### Manual deployments
+
+In GitHub Actions, open the workflow for your target, choose **Run workflow**,
+and select the corresponding branch.
+
+| Frontend target | Branch | Workflow |
+| --- | --- | --- |
+| Testnet | `testnet` | [Testnet Faucet Frontend Deployment](.github/workflows/deploy-faucet-frontend-testnet.yml) |
+| Internal Dev | `dev` | [Dev Faucet Frontend Deployment](.github/workflows/deploy-faucet-frontend-dev.yml) |
+
+The frontend workflows reject other branches and tags before requesting AWS
+credentials. The frontend deployment target for `main` is currently undefined.
+Testnet uses the `asi-chain-faucet-prod-frontend` CodeBuild project in `us-east-1`.
+
+GitHub requires the manual workflow files on the default branch (`testnet`).
+Each run uses the workflow version on the selected branch, so the updated Dev
+workflow must also reach `dev` before its branch check takes effect there.
+[GitHub's manual workflow guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+
+For manual backend deployments, use
+[Deploy Faucet Backend Dev](.github/workflows/deploy-faucet-server-dev.yml).
+
 ### Additional Resources
 
 - **[ASI Alliance Documentation](https://docs.asichain.io)** - General ASI blockchain documentation
@@ -260,6 +325,36 @@ See [server/Cargo.toml](server/Cargo.toml) and [web/package.json](web/package.js
 ---
 
 ## Contributing
+
+### Tests and continuous integration
+
+The **Faucet tests** workflow runs for pull requests targeting `dev` or `main`,
+pushes to either branch, and manual runs. It checks backend formatting and runs
+`cargo test --locked --all-targets` with the toolchain in
+`server/rust-toolchain.toml` and the committed Cargo git dependency.
+**Faucet frontend tests** runs the amount tests, TypeScript/Vite build and lint
+with Node.js 24. On the same branches it runs when files in `web/`, its own
+workflow or a frontend deployment workflow change. Both test workflows also
+support manual runs.
+Test logs are retained as workflow artifacts for seven days, including failed
+test runs. Superseded runs for the same PR are cancelled.
+
+To run the same checks locally after installing the prerequisites:
+
+```bash
+(cd server && cargo fmt --all -- --check && cargo test --locked --all-targets)
+(cd web && npm ci --no-audit --no-fund && npm run test:amounts && npm run build && npm run lint)
+```
+
+The frontend dependency lockfile is committed and used by CI and Docker builds.
+These tests use local fixtures and HTTP stubs; they
+need no validator keys, live nodes, or deployment credentials.
+
+The frontend keeps TypeScript 5.9 within the supported `typescript-eslint` range
+and Vite 6.4 on its supported security-fix line. A scoped `minimatch` override for
+`@typescript-eslint/typescript-estree` selects the patched 11.0.1+ release for
+[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249).
+Reassess this override when the upstream dependency range accepts a patched release.
 
 Known issues and bugs are tracked in the [Issues](https://github.com/asi-alliance/asi-chain-faucet/issues) section.  
 If you encounter a problem that is not listed, please feel free to open a new issue and provide as much detail as possible.

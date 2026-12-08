@@ -31,6 +31,10 @@ rustc --version
 cargo --version
 ```
 
+The backend uses `nightly-2026-02-09`, selected automatically by
+`server/rust-toolchain.toml`. Install it with
+`rustup toolchain install nightly-2026-02-09` if needed.
+
 **System Dependencies:**
 ```bash
 # Ubuntu/Debian
@@ -55,18 +59,18 @@ rustup component add clippy
 
 ### Initial Setup
 
-1. **Clone repository with submodules:**
+1. **Clone the repository:**
 
 ```bash
-git clone --recursive https://github.com/asi-alliance/asi-chain-faucet.git
+git clone https://github.com/asi-alliance/asi-chain-faucet.git
 cd asi-chain-faucet/server
 ```
 
-If already cloned without `--recursive`:
-```bash
-git submodule init
-git submodule update
-```
+The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
+at the revision in [Cargo.toml](Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+Cargo fetches the client automatically.
+[Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
+Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
 
 2. **Create configuration file:**
 
@@ -82,7 +86,7 @@ PRIVATE_KEY=<your_test_private_key>
 NODE_HOSTS=["<your_testnet_node_host>"]
 NODE_GRPC_PORTS=[<your_node_grpc_port>]
 NODE_HTTP_PORTS=[<your_node_http_port>]
-READONLY_HOST=<your_readonly_host>
+OBSERVER_HOST=<your_observer_host>
 RUST_LOG=asi_faucet=debug,tower_http=debug
 ```
 
@@ -96,17 +100,18 @@ Create a `.env` file with development-specific settings:
 
 ```bash
 # Development Configuration
-FAUCET_AMOUNT=10000000000000
-FAUCET_MAX_BALANCE=5000000000000
+FAUCET_TOKEN_DECIMALS=18  # Must match the development chain
+FAUCET_AMOUNT=10000      # ASI tokens
+FAUCET_MAX_BALANCE=20000 # ASI tokens
 PRIVATE_KEY=<dev_private_key>
 
 # Local or testnet nodes
 NODE_HOSTS=["<your_node_host>"]  # Host without port (e.g., "192.168.1.1" or "node.example.com")
 NODE_GRPC_PORTS=[<your_node_grpc_port>]
 NODE_HTTP_PORTS=[<your_node_http_port>]
-READONLY_HOST=localhost
-READONLY_GRPC_PORT=40452
-READONLY_HTTP_PORT=40453
+OBSERVER_HOST=localhost
+OBSERVER_GRPC_PORT=40452
+OBSERVER_HTTP_PORT=40453
 
 # Development server settings
 SERVER_HOST=127.0.0.1
@@ -181,7 +186,7 @@ curl -X POST http://localhost:40470/transfer \
 src/
 ├── main.rs              # Entry point, logging setup
 ├── config.rs            # Configuration loading and validation
-├── utils.rs             # Utility functions
+├── utils.rs             # Token conversion alias, node selection, validation
 │
 ├── core/                # Application core
 │   ├── mod.rs
@@ -202,8 +207,15 @@ src/
 │
 └── services/            # Business logic
     ├── mod.rs
-    └── node_cli.rs      # Blockchain interaction
+    ├── alerts.rs        # Mattermost notifications
+    ├── claims.rs        # Durable per-recipient reservations
+    └── node_cli.rs      # Blockchain interaction service
 ```
+
+The faucet's `utils::tokens_to_units` is a local alias for
+`node_cli::vault::tokens_to_dust`. The Rust-client API keeps its original name.
+Reservations are persisted before submission and reconciled on a later claim;
+the backend does not poll them in the background.
 
 ### Adding New Endpoints
 
@@ -358,13 +370,17 @@ sudo apt install protobuf-compiler
 brew install protobuf
 ```
 
-#### "submodule `rust-client` is not initialized"
+#### Client dependency fetch fails
 
-**Solution:**
+Cargo downloads the pinned client revision from GitHub. Verify network access,
+then retry from `server`:
+
 ```bash
-git submodule init
-git submodule update
+cargo fetch --locked
 ```
+
+To change the client revision, update `rev` in `server/Cargo.toml`, refresh
+`server/Cargo.lock`, and run the backend checks before committing both files.
 
 #### "error: failed to compile openssl-sys"
 

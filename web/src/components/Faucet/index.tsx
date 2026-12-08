@@ -1,13 +1,12 @@
 import AddressBalance from "@components/AddressBalance";
 import LoaderWithLabel from "@components/LoaderWithLabel";
 import { useFaucetTransactions } from "@context/FaucetTransactionsContext";
-import { faucetTokens, getBalance } from "@api/index";
-import { convertCogsToBalance } from "@utils/methods";
+import { faucetTokens, getBalance, getMonetaryConfig, SubmissionUnknownError } from "@api/index";
+import { formatDisplayAtomic, isEligible } from "@utils/amounts";
 import ValidationMessagesList, {
     TValidationMessage,
 } from "@components/ValidationMessagesList";
 import {
-    BALANCE_FAUCET_CEILING,
     FaucetCoins,
     FaucetPhases,
 } from "@utils/constants";
@@ -26,7 +25,9 @@ export interface IFaucetProps {
 
 const Faucet = ({ address }: IFaucetProps): ReactElement => {
     const [errorsList, setErrorsList] = useState<TValidationMessage[]>([]);
-    const [addressBalance, setAddressBalance] = useState<number | null>(null);
+    const [faucetAmount, setFaucetAmount] = useState<string | null>(null);
+    const [eligibilityCeiling, setEligibilityCeiling] = useState<string | null>(null);
+    const [addressBalance, setAddressBalance] = useState<string | null>(null);
     const [isAddressBalanceFetching, setIsAddressBalanceFetching] =
         useState<boolean>(false);
     const [faucetPhase, setFaucetPhase] = useState<FaucetPhases>(
@@ -52,7 +53,7 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
             setIsAddressBalanceFetching(true);
             setIsFlowCompleted(false);
 
-            const balance = await getBalance(address);
+            const [balance, config] = await Promise.all([getBalance(address), getMonetaryConfig()]);
 
             if (requestId !== requestIdRef.current) {
                 return;
@@ -64,16 +65,18 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                 );
             }
 
-            const formattedBalance = convertCogsToBalance(balance);
+            const formattedBalance = formatDisplayAtomic(balance, config.decimals);
 
             setAddressBalance(formattedBalance);
+            setEligibilityCeiling(formatDisplayAtomic(config.ceiling.toString(), config.decimals));
+            setFaucetAmount(formatDisplayAtomic(config.amount.toString(), config.decimals));
 
-            if (formattedBalance <= BALANCE_FAUCET_CEILING) {
+            if (isEligible(balance, config.ceiling)) {
                 setFaucetPhase(FaucetPhases.READY_TO_CLAIM);
                 setErrorsList([]);
             } else {
                 setFaucetPhase(FaucetPhases.ELIGIBILITY_TEST);
-                setErrorsList(["Your address is not eligible"]);
+                setErrorsList([`Your balance must be below ${formatDisplayAtomic(config.ceiling.toString(), config.decimals)} ASI to claim tokens.`]);
             }
         } catch (error) {
             if (requestId !== requestIdRef.current) {
@@ -119,6 +122,10 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
         } catch (error) {
             console.error(error);
 
+            if (error instanceof SubmissionUnknownError) {
+                setLastTransactionHash(error.deployId);
+            }
+
             const message =
                 error instanceof Error
                     ? error.message
@@ -157,6 +164,10 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                         </div>
 
                         <div className="faucet-initiator">
+                            {eligibilityCeiling !== null && (
+                                <p>Receive {faucetAmount} ASI when your balance is below {eligibilityCeiling} ASI.
+                                    One claim at a time; retries resume a pending claim.</p>
+                            )}
                             <button
                                 onClick={faucet}
                                 disabled={

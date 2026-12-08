@@ -2,6 +2,7 @@
 /target/
 **/*.rs.bk
 *.lock
+!/Cargo.lock
 
 # IDE files
 .vscode/
@@ -24,3 +25,6 @@ Thumbs.db
 
 
 *.log
+
+# Durable claim journal
+.faucet-claims/
