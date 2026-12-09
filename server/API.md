@@ -172,7 +172,7 @@ the original `deploy_id` and shows the transfer error.
 **Processing Flow:**
 
 1. Validate the address and acquire the network/recipient journal lock; an active claim returns 409.
-2. Reconcile an existing reservation. `Pending` retries may resubmit the same signed bytes and return the same deploy ID. Missing status or reconciliation errors return 503 and retain the reservation. Finalized claims require an updated finalized balance.
+2. Reconcile an existing reservation with the saved signed deploy. The faucet sends the original signed bytes to the observer's `POST /api/deploy-finalization-status`. A `Pending` answer, observer lag, missing history, unlimited contestability or an unresolved expiry basis keeps the reservation and may resubmit the same signed bytes with the same deploy ID. Missing status or reconciliation errors return 503 and retain the reservation. Finalized claims require an updated finalized balance. Only a terminal `Expired` with complete finalized-basis evidence that passes the validity-window check, or a recorded register expiry, permits a fresh claim.
 3. Read the recipient balance and require it to be strictly below the eligibility ceiling before preparing a new claim.
 4. Select a random validator node with an availability check:
    - Nodes are shuffled randomly
@@ -322,6 +322,18 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 | DeployError | Execution failure, expiry, vault transfer rejection or deploy queue rejection |
 | Unknown | Observer returned an unrecognized finalization state |
 
+Claim retries use the saved signed deploy and the observer's reconciliation
+endpoint, not this signature-only lookup. A basis-less `Expired` is the
+observer's write-once terminal register verdict and releases the reservation.
+A reconciled `Expired` for a deploy the observer has never seen must name a
+complete basis (`basis_block_hash` and `basis_block_height`) that the faucet
+verifies against `/api/status`; see
+[CONFIGURATION.md](CONFIGURATION.md#durable-claim-reservations-issue-44).
+A network or shard mismatch between the observer and the saved claim returns
+HTTP 503 and keeps the reservation. An observer that does not serve the
+reconciliation endpoint falls back to this lookup, so a deploy it has never
+observed remains `Deploying`.
+
 **Error Responses:**
 
 Invalid deploy ID format (400 Bad Request):
@@ -349,7 +361,7 @@ Query failed (500 Internal Server Error):
 - Attempts per request: `max(1, DEPLOY_MAX_WAIT_SEC / DEPLOY_CHECK_INTERVAL_SEC)` using integer division
 - Check interval: 2 seconds (configurable)
 - HTTP 404 from the finalization endpoint is a query error, not `Pending`; the faucet returns HTTP 500 and logs the observer error
-- Polling does not clear journal reservations; those are reconciled on the next `/transfer` request
+- Polling does not clear journal reservations. On the next `/transfer`, the faucet sends the saved signed deploy to `POST /api/deploy-finalization-status`; it verifies an expiry basis against `/api/status` and keeps the reservation for `Pending` or incomplete evidence
 
 **Response Time:**
 - Typical: 200-500ms
@@ -461,9 +473,15 @@ pending. The journal retains the submission outcome across restart. Each
 A concurrent active request returns 409 (retry shortly). Reconciliation or
 journal failures return 503 and preserve existing reservations. Node-reported
 canonical terminal states are reconciled before admitting another distribution.
-Finalized claims require an updated finalized balance. When the observer reports
-`Pending` without an inclusion block, the faucet checks configured validator
-HTTP endpoints for queue-local rejections. A queue-local rejection
+Finalized claims require an updated finalized balance. For a deploy the observer
+has never observed, the faucet POSTs the persisted signed deploy to
+`/api/deploy-finalization-status`. An `Expired` answer releases the reservation
+only with a complete basis block hash and height whose height is at or below the
+observer's finalized tip and past the deploy's validity window; a missing basis,
+observer lag, delayed inclusion, unlimited contestability or unavailable chain
+parameters keep it pending. When the observer reports `Pending` without an
+inclusion block, the faucet checks configured validator HTTP endpoints for
+queue-local rejections. A queue-local rejection
 leaves the reservation in place and raises an operator alert; it clears only if
 another validator finalizes the deploy or the reservation is removed with the
 manual procedure. See CONFIGURATION.md for required persistent storage and

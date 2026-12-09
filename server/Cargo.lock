@@ -145,10 +145,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "crypto",
  "dotenvy",
+ "models",
  "node_cli",
  "num-bigint",
  "proptest",
+ "prost",
  "rand 0.9.5",
  "regex",
  "reqwest",
