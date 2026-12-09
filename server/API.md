@@ -106,7 +106,8 @@ Balance at or above the eligibility ceiling (400 Bad Request):
 }
 ```
 
-Claim reconciliation, preparation or journal storage unavailable (503 Service Unavailable):
+Claim capacity exhausted or claim reconciliation, preparation or journal storage
+unavailable (503 Service Unavailable):
 ```json
 {
   "error": "Claim unavailable. Any existing reservation is retained; retry later.",
@@ -114,6 +115,12 @@ Claim reconciliation, preparation or journal storage unavailable (503 Service Un
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
+
+Each Faucet process has 16 claim-processing slots. `POST /transfer` reserves a
+slot before attempting the recipient journal lock and holds it until that lock
+closes. If all slots are occupied, the request returns HTTP 503 even if a claim
+for the same recipient is already in progress. With a slot available, a busy
+recipient lock returns HTTP 409.
 
 Submission errors carry the original `deploy_id` and keep its reservation.
 The API returns queue retry hints in seconds in the `Retry-After` header and
@@ -171,8 +178,8 @@ the original `deploy_id` and shows the transfer error.
 
 **Processing Flow:**
 
-1. Validate the address and acquire the network/recipient journal lock; an active claim returns 409.
-2. Reconcile an existing reservation with the saved signed deploy. The faucet sends the original signed bytes to the observer's `POST /api/deploy-finalization-status`. A `Pending` answer, observer lag, missing history, unlimited contestability or an unresolved expiry basis keeps the reservation and may resubmit the same signed bytes with the same deploy ID. Missing status or reconciliation errors return 503 and retain the reservation. Finalized claims require an updated finalized balance. Only a terminal `Expired` with complete finalized-basis evidence that passes the validity-window check, or a recorded register expiry, permits a fresh claim.
+1. Validate the address, reserve a claim-processing slot and acquire the network/recipient journal lock; with a slot available, an active claim returns 409.
+2. Reconcile an existing reservation with the saved signed deploy. The faucet sends the original signed bytes to the observer's `POST /api/deploy-finalization-status`. A `Pending` answer, observer lag, missing history, unlimited contestability or an unresolved expiry basis keeps the reservation and may resubmit the same signed bytes with the same deploy ID. Before resubmitting a `Pending` deploy, sync the journal file and its parent directory, then send the saved bytes. A sync failure returns 503 before submission and retains the reservation. Missing status or reconciliation errors also return 503 and retain the reservation. For a finalized claim, read an updated finalized balance and return 400 if it meets or exceeds the ceiling. Only a terminal `Expired` with complete finalized-basis evidence that passes the validity-window check, or a recorded register expiry, permits a fresh claim.
 3. Read the recipient balance and require it to be strictly below the eligibility ceiling before preparing a new claim.
 4. Select a random validator node with an availability check:
    - Nodes are shuffled randomly
@@ -193,7 +200,7 @@ the original `deploy_id` and shows the transfer error.
 - `200 OK` - A signed claim is reserved; this does not prove successful submission or transfer
 - `400 Bad Request` - Invalid address or balance at or above the eligibility ceiling
 - `409 Conflict` - A concurrent request holds this recipient's claim lock
-- `503 Service Unavailable` - Balance, reconciliation, preparation or journal storage is unavailable
+- `503 Service Unavailable` - Claim capacity, balance, reconciliation, preparation or journal storage is unavailable
 
 ---
 
@@ -443,7 +450,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | 409 | Conflict | Another request holds the recipient's claim lock |
 | 413 | Payload Too Large | Request body exceeds 1MB limit |
 | 500 | Internal Server Error | Server-side error during processing |
-| 503 | Service Unavailable | Claim reconciliation, preparation or journal storage is unavailable |
+| 503 | Service Unavailable | Claim capacity, reconciliation, preparation or journal storage is unavailable |
 
 ---
 
@@ -470,18 +477,21 @@ resulting balance may exceed it. Only one deploy per network/recipient may be
 pending. The journal retains the submission outcome across restart. Each
 `POST /transfer` response for a submission includes the affected deploy ID.
 
-A concurrent active request returns 409 (retry shortly). Reconciliation or
-journal failures return 503 and preserve existing reservations. Node-reported
-canonical terminal states are reconciled before admitting another distribution.
-Finalized claims require an updated finalized balance. For a deploy the observer
-has never observed, the faucet POSTs the persisted signed deploy to
-`/api/deploy-finalization-status`. An `Expired` answer releases the reservation
-only with a complete basis block hash and height whose height is at or below the
-observer's finalized tip and past the deploy's validity window; a missing basis,
-observer lag, delayed inclusion, unlimited contestability or unavailable chain
-parameters keep it pending. When the observer reports `Pending` without an
-inclusion block, the faucet checks configured validator HTTP endpoints for
-queue-local rejections. A queue-local rejection
+With a processing slot available, a busy recipient lock returns 409 (retry
+shortly). Reconciliation or journal failures return 503 and preserve existing
+reservations. Node-reported canonical terminal states are reconciled before
+admitting another distribution. Finalized claims require an updated finalized
+balance. For a deploy the observer has never observed, the faucet POSTs the
+persisted signed deploy to `/api/deploy-finalization-status`. An `Expired`
+answer releases the reservation only with a complete basis block hash and height
+whose height is at or below the observer's finalized tip and past the deploy's
+validity window; a missing basis, observer lag, delayed inclusion, unlimited
+contestability or unavailable chain parameters keep it pending. Before
+resubmitting a pending reservation, the faucet syncs the journal file and its
+parent directory; a sync failure returns 503 and preserves the reservation.
+When the observer reports `Pending` without an inclusion block, the faucet
+checks configured validator HTTP endpoints for queue-local rejections. A
+queue-local rejection
 leaves the reservation in place and raises an operator alert; it clears only if
 another validator finalizes the deploy or the reservation is removed with the
 manual procedure. See CONFIGURATION.md for required persistent storage and
