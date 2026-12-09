@@ -18,7 +18,7 @@ pub(crate) trait ClaimNode {
     async fn prepare(&self, address: &str) -> Result<Vec<u8>>;
     fn deploy_id(&self, signed: &[u8]) -> Result<String>;
     async fn submit(&self, signed: &[u8]) -> Result<()>;
-    async fn status(&self, id: &str) -> Result<ClaimStatus>;
+    async fn status(&self, id: &str, saved: &[u8]) -> Result<ClaimStatus>;
 }
 
 pub(crate) enum ClaimStatus {
@@ -370,6 +370,7 @@ impl ClaimStore {
         ceiling: &BigUint,
     ) -> Result<String, ClaimError> {
         // The guard stays held across eligibility, preparation and submission.
+        let mut finalized_balance = None;
         if let Some(entry) = existing {
             let (reservation, history, refresh, expired) = match entry {
                 JournalEntry::PossiblySubmitted(reservation) => (
@@ -393,7 +394,10 @@ impl ClaimStore {
             if node.deploy_id(&reservation.signed)? != reservation.deploy_id {
                 return Err(anyhow::anyhow!("Corrupt claim journal").into());
             }
-            match node.status(&reservation.deploy_id).await? {
+            match node
+                .status(&reservation.deploy_id, &reservation.signed)
+                .await?
+            {
                 ClaimStatus::Pending => {
                     if let Some(refresh) = refresh {
                         if let Ok(remaining) = refresh.after.duration_since(SystemTime::now()) {
@@ -416,15 +420,15 @@ impl ClaimStore {
                 ClaimStatus::Finalized(block) => {
                     // Read finalized state at or beyond the canonical inclusion. An observer
                     // lagging finalization must never reopen the old eligibility window.
-                    let balance = node.balance(address, Some(&block)).await?;
-                    if !crate::config::is_eligible(&balance, ceiling)? {
-                        return Err(ClaimError::Ineligible);
-                    }
+                    finalized_balance = Some(node.balance(address, Some(&block)).await?);
                 }
                 ClaimStatus::Failed | ClaimStatus::Expired => {}
             }
         }
-        let balance = node.balance(address, None).await?;
+        let balance = match finalized_balance {
+            Some(balance) => balance,
+            None => node.balance(address, None).await?,
+        };
         if !crate::config::is_eligible(&balance, ceiling)? {
             return Err(ClaimError::Ineligible);
         }
@@ -566,7 +570,7 @@ mod tests {
             anyhow::ensure!(!self.unknown.load(Ordering::SeqCst), "submission timed out");
             Ok(())
         }
-        async fn status(&self, _: &str) -> Result<ClaimStatus> {
+        async fn status(&self, _: &str, _: &[u8]) -> Result<ClaimStatus> {
             anyhow::ensure!(
                 !self.unavailable.load(Ordering::SeqCst),
                 "observer unavailable"
@@ -953,6 +957,8 @@ mod tests {
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
         node.unavailable.store(false, Ordering::SeqCst);
         *node.finalized_balance.lock().unwrap() = "9".into();
+        // A second balance read would reject the claim at the ceiling.
+        *node.balance.lock().unwrap() = "10".into();
         assert_eq!(
             store
                 .claim(&node, "recipient", &amount(), &amount())

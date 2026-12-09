@@ -146,10 +146,13 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "crypto",
  "dotenv",
+ "models",
  "node_cli",
  "num-bigint",
  "proptest",
+ "prost",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -2194,8 +2197,8 @@ dependencies = [
 
 [[package]]
 name = "node_cli"
-version = "0.3.1"
-source = "git+https://github.com/F1R3FLY-io/rust-client.git?rev=c4b8a7044e22fea05b9a42e5bc4889f75346d920#c4b8a7044e22fea05b9a42e5bc4889f75346d920"
+version = "0.3.2"
+source = "git+https://github.com/F1R3FLY-io/rust-client.git?rev=e2ce43e47090059b01446a5d0edd55e75cc2ac7e#e2ce43e47090059b01446a5d0edd55e75cc2ac7e"
 dependencies = [
  "blake2",
  "bs58",
