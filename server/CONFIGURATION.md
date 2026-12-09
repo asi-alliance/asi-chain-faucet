@@ -876,6 +876,10 @@ when it is proven the saved deploy can no longer execute:
 - `maxParentDepth` equal to `2147483647` (`i32::MAX`) means unlimited
   contestability and never proves expiry.
 
+The basis hash is retained for operator diagnosis; the release gate checks its
+shape, the finalized tip and the validity window against the node's shard
+parameters.
+
 Observer lag that leaves the basis at or below the bound, delayed inclusion,
 missing history, a missing or partial basis, unavailable chain parameters and
 malformed basis hashes all keep the reservation as `Pending`. Expiry is never
