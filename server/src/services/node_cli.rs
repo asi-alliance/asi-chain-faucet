@@ -191,9 +191,12 @@ async fn read_node_status(host: &str, http_port: u16) -> Result<NodeStatus> {
     response.json().await.context("Invalid node status")
 }
 
-/// The node bounds deploy reconciliation by the citability horizon plus the
-/// merge floor-distance allowance. Keep this in step with the node's
-/// `MAX_FLOOR_DISTANCE_BLOCKS`.
+/// The node bounds deploy reconciliation by the citability horizon
+/// (`maxParentDepth`) plus its merge floor-distance allowance. This mirrors
+/// `MAX_FLOOR_DISTANCE_BLOCKS` in f1r3node-rust
+/// (`casper/src/rust/util/rholang/interpreter_util.rs`). A larger value can
+/// only delay release; a smaller value weakens this independent check without
+/// bypassing the node's own bound.
 const MAX_FLOOR_DISTANCE_BLOCKS: i64 = 256;
 
 /// A deploy-finalization answer from the observer's reconciled endpoint. The
@@ -214,6 +217,8 @@ struct ReconciledFinalizationStatus {
 }
 
 impl ReconciledFinalizationStatus {
+    /// A complete basis is required for an independent expiry proof. A partial
+    /// basis is not proof, but it is also not a register lookup.
     fn has_basis(&self) -> bool {
         self.basis_block_hash.is_some() || self.basis_block_height.is_some()
     }
@@ -619,6 +624,16 @@ impl NodeCliService {
         ))?)
     }
 
+    /// A bounded client for observer read calls. Redirects could supply another
+    /// node's status, so they stay disabled.
+    fn observer_http_client(endpoint: &Endpoint) -> Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .connect_timeout(endpoint.connect_timeout())
+            .timeout(endpoint.request_timeout())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?)
+    }
+
     fn observer(&self) -> Result<NodeHttp> {
         Ok(NodeHttp::new(self.observer_endpoint()?)?)
     }
@@ -628,14 +643,10 @@ impl NodeCliService {
     /// option it supports.
     async fn reconciled_finalization_status(
         &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
         body: &serde_json::Value,
     ) -> Result<Option<ReconciledFinalizationStatus>> {
-        let endpoint = self.observer_endpoint()?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(endpoint.connect_timeout())
-            .timeout(endpoint.request_timeout())
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         let url = format!("{endpoint}/api/deploy-finalization-status");
         let response = client
             .post(&url)
@@ -647,6 +658,10 @@ impl NodeCliService {
             response.status(),
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
         ) {
+            warn!(
+                "FAUCET: Observer {}:{} does not serve POST /api/deploy-finalization-status; using signature-only status",
+                self.config.observer_host, self.config.observer_http_port
+            );
             return Ok(None);
         }
         anyhow::ensure!(
@@ -661,13 +676,11 @@ impl NodeCliService {
             .map(Some)
     }
 
-    async fn reconciliation_chain_status(&self) -> Result<ReconciliationChainStatus> {
-        let endpoint = self.observer_endpoint()?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(endpoint.connect_timeout())
-            .timeout(endpoint.request_timeout())
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+    async fn reconciliation_chain_status(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
+    ) -> Result<ReconciliationChainStatus> {
         let url = format!("{endpoint}/api/status");
         let response = client
             .get(&url)
@@ -691,6 +704,8 @@ impl NodeCliService {
     /// fail closed.
     async fn basis_proves_expiry(
         &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
         status: &ReconciledFinalizationStatus,
         deploy: &DeployData,
         compatibility: Option<&TransferCompatibility>,
@@ -702,7 +717,7 @@ impl NodeCliService {
         if !is_block_hash(hash) || height < 0 {
             return Ok(false);
         }
-        let chain = self.reconciliation_chain_status().await?;
+        let chain = self.reconciliation_chain_status(client, endpoint).await?;
         if let Some(compatibility) = compatibility {
             anyhow::ensure!(
                 chain.network_id == compatibility.network_id,
@@ -713,6 +728,9 @@ impl NodeCliService {
                 "Observer shard does not match the saved claim"
             );
         }
+        // A journal that predates the compatibility snapshot has no recorded
+        // network id; only the deploy shard and the optional FAUCET_SHARD_ID
+        // pin can be compared.
         anyhow::ensure!(
             chain.shard_id == deploy.shard_id,
             "Observer shard does not match the saved deploy shard"
@@ -756,7 +774,12 @@ impl NodeCliService {
             "Claim journal deploy ID does not match its signed bytes"
         );
         let (deploy_data, body) = observer_deploy(&prepared.signed)?;
-        let Some(status) = self.reconciled_finalization_status(&body).await? else {
+        let endpoint = self.observer_endpoint()?;
+        let client = Self::observer_http_client(&endpoint)?;
+        let Some(status) = self
+            .reconciled_finalization_status(&client, &endpoint, &body)
+            .await?
+        else {
             return self
                 .claim_status_from_finalization(id, self.finalization_status(id).await?)
                 .await;
@@ -775,7 +798,13 @@ impl NodeCliService {
             // legitimately be empty when the recorded inclusion block is no
             // longer DAG-visible, so the verdict itself is terminal.
             if !self
-                .basis_proves_expiry(&status, &deploy_data, prepared.compatibility.as_ref())
+                .basis_proves_expiry(
+                    &client,
+                    &endpoint,
+                    &status,
+                    &deploy_data,
+                    prepared.compatibility.as_ref(),
+                )
                 .await?
             {
                 return Ok(ClaimStatus::Pending);
@@ -1048,6 +1077,17 @@ mod claim_tests {
                 .unwrap_err();
             assert!(error.to_string().contains("nonpositive maxPhloLimit"));
         }
+    }
+
+    #[test]
+    fn expiry_bound_matches_the_node_contestability_rule() {
+        // validAfter(10) + lifespan(30) + maxParentDepth(10) + 256.
+        assert_eq!(expiry_bound(10, 30, 10), Some(306));
+        assert_eq!(expiry_bound(-1, 30, 10), Some(295));
+        assert_eq!(expiry_bound(10, 30, i64::from(i32::MAX)), None);
+        assert_eq!(expiry_bound(10, -1, 10), None);
+        assert_eq!(expiry_bound(10, 30, -1), None);
+        assert_eq!(expiry_bound(i64::MAX, 1, 1), Some(i64::MAX));
     }
 
     fn prepared_transfer(endpoint: String) -> PreparedTransfer {
@@ -2257,6 +2297,72 @@ mod claim_tests {
     }
 
     #[tokio::test]
+    async fn reconciliation_forwards_signed_parameters_exactly() {
+        use f1r3fly_crypto::rust::private_key::PrivateKey;
+        use f1r3fly_crypto::rust::signatures::secp256k1::Secp256k1;
+        use f1r3fly_crypto::rust::signatures::signed::Signed;
+        use f1r3fly_models::rust::deploy_parameters::{DeployParameter, RholangValue};
+        use prost::Message as _;
+
+        let parameters = vec![
+            DeployParameter {
+                name: "input".into(),
+                value: RholangValue::List(vec![RholangValue::Int(-42), RholangValue::Nil]),
+            },
+            DeployParameter {
+                name: "label".into(),
+                value: RholangValue::String("faucet".into()),
+            },
+        ];
+        let signed = Signed::create(
+            DeployData {
+                term: "Nil".into(),
+                time_stamp: 1,
+                phlo_price: 1.into(),
+                phlo_limit: 50_000,
+                valid_after_block_number: 10,
+                shard_id: node_cli::deploy::DEFAULT_SHARD_ID.into(),
+                expiration_timestamp: None,
+                parameters: parameters.clone(),
+            },
+            Box::new(Secp256k1),
+            PrivateKey::from_bytes(&[1; 32]),
+        )
+        .unwrap();
+        let proto = DeployData::to_proto(signed);
+        let prepared = PreparedTransfer {
+            signed: proto.encode_to_vec(),
+            endpoint: String::new(),
+            compatibility: Some(
+                TransferCompatibility::from_status(
+                    &serde_json::from_value(validator_status()).unwrap(),
+                )
+                .unwrap(),
+            ),
+        };
+
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured.clone()).await;
+        let node = observer_service(port);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        let body = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            body["data"]["parameters"],
+            serde_json::to_value(&parameters).unwrap()
+        );
+        let request: f1r3fly_models::rust::deploy_request::DeployRequest =
+            serde_json::from_value(body).unwrap();
+        assert_eq!(request.to_signed().unwrap().data.parameters, parameters);
+        observer.abort();
+    }
+
+    #[tokio::test]
     async fn observer_lag_and_delayed_inclusion_stay_pending_until_finalized() {
         let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
         let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
@@ -2426,6 +2532,101 @@ mod claim_tests {
             claim_status(&node, &prepared).await.unwrap(),
             ClaimStatus::Expired
         ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_405_falls_back_to_the_register_lookup() {
+        let app = Router::new()
+            .route(
+                "/api/deploy-finalization-status",
+                get(|| async { Json(serde_json::json!({"state": "Pending"})) }),
+            )
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async {
+                    Json(serde_json::json!({"state": "Expired", "rejection_count": 0}))
+                }),
+            );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_server_error_keeps_the_reservation() {
+        let app = Router::new().route(
+            "/api/deploy-finalization-status",
+            post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared).await.err().unwrap();
+        assert!(error.to_string().contains("HTTP 500"), "{error:#}");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_journal_checks_the_observer_shard_without_a_network_snapshot() {
+        let basis_hash = "ab".repeat(32);
+        let reply = Arc::new(Mutex::new(finalization(
+            "Expired",
+            0,
+            None,
+            Some((&basis_hash, 307)),
+        )));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain.clone(), captured).await;
+        let mut node = observer_service(port);
+        node.config.expected_shard_id = None;
+        let prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let saved = legacy_transfer(&prepared);
+
+        // An old journal has no compatibility snapshot, so the observer's
+        // network is not compared. Its shard still is.
+        let mut foreign_network = chain_status(Some(30), Some(10), Some(400));
+        foreign_network["networkId"] = serde_json::json!("another-chain");
+        *chain.lock().unwrap() = foreign_network;
+        assert!(matches!(
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+
+        let mut foreign_shard = chain_status(Some(30), Some(10), Some(400));
+        foreign_shard["shardId"] = serde_json::json!("another-shard");
+        *chain.lock().unwrap() = foreign_shard;
+        let error = ClaimNode::status(&node, &id, &saved).await.err().unwrap();
+        assert!(error.to_string().contains("shard"), "{error:#}");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn faucet_shard_pin_rejects_foreign_reconciled_expiry() {
+        let basis_hash = "ab".repeat(32);
+        let reply = Arc::new(Mutex::new(finalization(
+            "Expired",
+            0,
+            None,
+            Some((&basis_hash, 307)),
+        )));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured).await;
+        let mut node = observer_service(port);
+        node.config.expected_shard_id = Some("another-shard".into());
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared).await.err().unwrap();
+        assert!(error.to_string().contains("FAUCET_SHARD_ID"), "{error:#}");
         observer.abort();
     }
 }

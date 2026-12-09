@@ -146,6 +146,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "crypto",
  "dotenv",
  "models",
  "node_cli",

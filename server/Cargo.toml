@@ -46,3 +46,5 @@ prost = "0.14.4"
 [dev-dependencies]
 proptest = "1.12.0"
 axum = { version = "0.8.9", features = ["http2"] }
+# Signing fixtures for the parameter-forwarding test; same node protocol pin.
+f1r3fly-crypto = { package = "crypto", git = "https://github.com/F1R3FLY-io/f1r3node-rust.git", rev = "21c50a9dd3d513a8db2e834e8fc41d026a03787f" }

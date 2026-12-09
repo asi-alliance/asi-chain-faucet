@@ -66,9 +66,11 @@ The observer must serve `/api/balance/{address}` and
 `/api/deploy-finalization-status/{id}`. Claim recovery additionally sends the
 saved signed deploy to `POST /api/deploy-finalization-status` and verifies a
 reconciled expiry against `/api/status` (`deployLifespan`, `maxParentDepth` and
-`lastFinalizedBlockNumber`). Missing finalization support is reported as an error
-when querying deploy status; an observer without the reconciliation endpoint
-keeps signature-only results, so a never-observed deploy remains pending. Keep
+`lastFinalizedBlockNumber`). These require a node build with saved-deploy
+reconciliation (f1r3node-rust #1180); an observer without the reconciliation
+endpoint keeps signature-only results, so a never-observed deploy remains
+pending, and missing finalization support is reported as an error when querying
+deploy status. Keep
 `FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
 [inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
 for claims that remain pending.

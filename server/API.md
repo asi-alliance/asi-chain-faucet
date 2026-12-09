@@ -329,8 +329,10 @@ A reconciled `Expired` for a deploy the observer has never seen must name a
 complete basis (`basis_block_hash` and `basis_block_height`) that the faucet
 verifies against `/api/status`; see
 [CONFIGURATION.md](CONFIGURATION.md#durable-claim-reservations-issue-44).
-An observer that does not serve the reconciliation endpoint falls back to this
-lookup, so a deploy it has never observed remains `Deploying`.
+A network or shard mismatch between the observer and the saved claim returns
+HTTP 503 and keeps the reservation. An observer that does not serve the
+reconciliation endpoint falls back to this lookup, so a deploy it has never
+observed remains `Deploying`.
 
 **Error Responses:**
 

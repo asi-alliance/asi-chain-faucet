@@ -869,8 +869,10 @@ when it is proven the saved deploy can no longer execute:
   matching `shardId`, numeric `deployLifespan` and `maxParentDepth`, and a
   nonnegative `lastFinalizedBlockNumber` at or above the basis.
 - The basis height must be strictly greater than
-  `validAfterBlockNumber + deployLifespan + maxParentDepth + 256`. The final
-  term is the node's merge floor-distance allowance and citability horizon.
+  `validAfterBlockNumber + deployLifespan + maxParentDepth + 256`. The
+  `maxParentDepth` term is the node's citability horizon; `256` is its merge
+  floor-distance allowance. Keep the constant aligned with the node's
+  `MAX_FLOOR_DISTANCE_BLOCKS`: a larger value only delays release.
 - `maxParentDepth` equal to `2147483647` (`i32::MAX`) means unlimited
   contestability and never proves expiry.
 
@@ -879,7 +881,11 @@ missing history, a missing or partial basis, unavailable chain parameters and
 malformed basis hashes all keep the reservation as `Pending`. Expiry is never
 inferred from elapsed wall-clock time. The faucet reuses the same journal and
 signed bytes while pending. `FAUCET_SHARD_ID`, when set, must also match the
-observer's reported shard before a basis is accepted.
+observer's reported shard before a basis is accepted. A network or shard
+mismatch is a reconciliation error: `/transfer` returns HTTP 503 and keeps the
+reservation. A journal that predates the compatibility snapshot has no recorded
+network id; the faucet compares only the observer's shard with the saved deploy
+and `FAUCET_SHARD_ID`.
 
 The observer must support these HTTP endpoints:
 
@@ -888,6 +894,11 @@ The observer must support these HTTP endpoints:
 - `POST /api/deploy-finalization-status` with the saved signed deploy for
   never-observed reconciliation.
 - `/api/status` for the chain parameters used to verify an expiry basis.
+
+The POST endpoint and the `/api/status` chain parameters are served by
+f1r3node-rust builds that include the saved-deploy reconciliation
+([#1180](https://github.com/F1R3FLY-io/f1r3node-rust/pull/1180)); an older
+observer keeps the signature-only fallback.
 
 An unknown deploy returns HTTP 200 `Pending` from the signature-only endpoint;
 HTTP 404 means that endpoint is unavailable or unsupported. A 404 is reported as
