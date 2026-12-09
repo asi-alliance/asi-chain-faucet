@@ -859,8 +859,11 @@ gets a fail-closed verdict judged against the observer's finalized floor,
 instead of an unconditional `Pending`. `Expired` releases the reservation only
 when it is proven the saved deploy can no longer execute:
 
-- A recorded terminal register verdict may answer without a basis. Its
-  `rejection_count` or inclusion block shows the lifecycle record.
+- A recorded terminal register verdict answers without a basis. The register
+  record is write-once canonical evidence; its display fields
+  (`rejection_count` and inclusion block) may be empty when the recorded
+  inclusion block is no longer DAG-visible, so they are not required to
+  release the reservation.
 - A reconciled verdict must include `basis_block_hash` (a full 64-character hex
   block hash) and `basis_block_height`. The observer's `/api/status` must report
   matching `shardId`, numeric `deployLifespan` and `maxParentDepth`, and a

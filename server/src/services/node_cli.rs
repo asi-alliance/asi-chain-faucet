@@ -767,17 +767,17 @@ impl NodeCliService {
                 self.report_deploy_failure(id, &rejection);
             }
         }
-        if status.state == "Expired" {
-            let proven = if status.has_basis() {
-                self.basis_proves_expiry(&status, &deploy_data, prepared.compatibility.as_ref())
-                    .await?
-            } else {
-                // A terminal record answers without a basis. The node writes it
-                // from finalized lifecycle evidence; a bare unproven answer can
-                // only be a register verdict.
-                status.rejection_count > 0 || status.latest_block_hash.is_some()
-            };
-            if !proven {
+        if status.state == "Expired" && status.has_basis() {
+            // A basis names the finalized floor a never-observed verdict was
+            // judged against; verify it independently. A basis-less `Expired`
+            // can only be the node's write-once terminal register verdict,
+            // whose display fields (rejection count and latest inclusion) may
+            // legitimately be empty when the recorded inclusion block is no
+            // longer DAG-visible, so the verdict itself is terminal.
+            if !self
+                .basis_proves_expiry(&status, &deploy_data, prepared.compatibility.as_ref())
+                .await?
+            {
                 return Ok(ClaimStatus::Pending);
             }
         }
@@ -2382,7 +2382,7 @@ mod claim_tests {
     }
 
     #[tokio::test]
-    async fn unresolved_expiry_stays_pending_while_register_verdicts_are_terminal() {
+    async fn register_expired_without_display_fields_is_terminal() {
         let reply = Arc::new(Mutex::new(finalization("Expired", 0, None, None)));
         let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
         let captured = Arc::new(Mutex::new(None));
@@ -2390,13 +2390,15 @@ mod claim_tests {
         let node = observer_service(port);
         let prepared = prepared_transfer(String::new());
 
-        // No basis and no register evidence cannot prove expiry.
+        // A basis-less Expired is the node's write-once terminal register
+        // verdict. Its display fields may be empty when the recorded inclusion
+        // block is no longer DAG-visible, so they are not proof conditions.
         assert!(matches!(
             claim_status(&node, &prepared).await.unwrap(),
-            ClaimStatus::Pending
+            ClaimStatus::Expired
         ));
 
-        // A register terminal verdict carries a rejection or inclusion record.
+        // The display fields do not change the terminal verdict.
         *reply.lock().unwrap() = finalization("Expired", 1, None, None);
         assert!(matches!(
             claim_status(&node, &prepared).await.unwrap(),

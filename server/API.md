@@ -323,10 +323,12 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 | Unknown | Observer returned an unrecognized finalization state |
 
 Claim retries use the saved signed deploy and the observer's reconciliation
-endpoint, not this signature-only lookup. An `Expired` reconciliation answer
-releases the reservation only when the observer names a complete basis
-(`basis_block_hash` and `basis_block_height`) that the faucet verifies against
-`/api/status`; see [CONFIGURATION.md](CONFIGURATION.md#durable-claim-reservations-issue-44).
+endpoint, not this signature-only lookup. A basis-less `Expired` is the
+observer's write-once terminal register verdict and releases the reservation.
+A reconciled `Expired` for a deploy the observer has never seen must name a
+complete basis (`basis_block_hash` and `basis_block_height`) that the faucet
+verifies against `/api/status`; see
+[CONFIGURATION.md](CONFIGURATION.md#durable-claim-reservations-issue-44).
 An observer that does not serve the reconciliation endpoint falls back to this
 lookup, so a deploy it has never observed remains `Deploying`.
 
