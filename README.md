@@ -262,8 +262,8 @@ asi-chain-faucet/
 
 **Frontend:**
 - React 19.3 - UI framework
-- TypeScript 5.9 - Type-safe JavaScript
-- Vite 6.4 - Fast build tool
+- TypeScript 6.0 - Type-safe JavaScript
+- Vite 8.4 - Fast build tool
 - Redux Toolkit 2.14 - State management
 
 **Infrastructure:**
@@ -356,11 +356,18 @@ The frontend dependency lockfile is committed and used by CI and Docker builds.
 These tests use local fixtures and HTTP stubs; they
 need no validator keys, live nodes, or deployment credentials.
 
-The frontend keeps TypeScript 5.9 within the supported `typescript-eslint` range
-and Vite 6.4 on its supported security-fix line. A scoped `minimatch` override for
-`@typescript-eslint/typescript-estree` selects the patched 11.0.1+ release for
+The frontend uses Node.js 24, matching the Docker build image and the frontend
+test workflow. It keeps TypeScript 6.0 within the supported `typescript-eslint`
+range and uses Vite 8.4 together with `@vitejs/plugin-react` 6.3, which requires
+Vite 8. ESLint 10 and `@eslint/js` 10 are supported by `typescript-eslint` 8.75.
+React Router 7.18 is retained because Router 8 is a separate compatibility
+decision. The React hooks configuration keeps the existing `rules-of-hooks` and
+`exhaustive-deps` checks while the React Compiler rules added in
+`eslint-plugin-react-hooks` 7.x are evaluated separately. The former scoped
+`minimatch` override is no longer needed because
+`@typescript-eslint/typescript-estree` 8.75 depends on `minimatch` 11 directly,
+which includes the fix for
 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249).
-Reassess this override when the upstream dependency range accepts a patched release.
 
 Known issues and bugs are tracked in the [Issues](https://github.com/asi-alliance/asi-chain-faucet/issues) section.  
 If you encounter a problem that is not listed, please feel free to open a new issue and provide as much detail as possible.
