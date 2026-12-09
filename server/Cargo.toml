@@ -15,8 +15,9 @@ tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "compression-br", "timeout", "cors", "limit"] }
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# 1.0.229 was yanked; 1.0.230 is the non-yanked patch.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Logging and diagnostics
 tracing = "0.1.44"
@@ -27,11 +28,18 @@ anyhow = "1.0.104"
 
 # Utilities
 regex = "1.13.1"
+# Retained at 0.4: node_cli 0.3.2 exposes num-bigint 0.4 values, and faucet
+# balances must stay byte-for-byte exact without string conversion.
 num-bigint = "0.4.8"
-dotenv = "0.15.0"
-chrono = { version = "0.4.45", features = ["serde"] }
+# Maintained replacement for the unmaintained dotenv crate.
+dotenvy = "0.15.7"
+# RFC 3339 error timestamps. Replaces direct chrono use (RUSTSEC-2026-0543).
+time = { version = "0.3.55", features = ["formatting"] }
 uuid = { version = "1.29.2", features = ["v4"] }
+# Retained at 0.9: the pinned node client graph shares rand 0.9.5.
 rand = "0.9.5"
+# Retained at 0.12: node_cli shares reqwest 0.12. Upgrading the direct line in
+# isolation would link two HTTP/TLS stacks. Revisit with the client dependency.
 reqwest = { version = "0.12.28", features = ["json", "rustls-tls"], default-features = false }
 
 # The client decodes typed admission refusals and queue cause metadata.

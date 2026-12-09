@@ -352,6 +352,17 @@ To run the same checks locally after installing the prerequisites:
 (cd web && npm ci --no-audit --no-fund && npm run test:amounts && npm run build && npm run lint)
 ```
 
+The **Faucet dependency audit** workflow runs the pinned `cargo-audit 0.23.0`
+against `server/Cargo.lock` on the same branches, weekly, and on manual runs.
+To reproduce it locally from `server`:
+
+```bash
+cargo audit --deny unsound --deny yanked
+```
+
+See [server/DEVELOPMENT.md](server/DEVELOPMENT.md#dependency-audit) for the
+audit policy and current retention decisions.
+
 The frontend dependency lockfile is committed and used by CI and Docker builds.
 These tests use local fixtures and HTTP stubs; they
 need no validator keys, live nodes, or deployment credentials.
