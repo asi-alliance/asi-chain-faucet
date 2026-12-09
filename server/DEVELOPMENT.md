@@ -383,10 +383,10 @@ cargo audit --format json > backend-audit.json
 
 ### Reviewed baseline
 
-Last reviewed on 2026-12-08 against RustSec advisory database commit
-`35cac1c5054654c38bccc4e77818412dd03f1f3d`: **0 vulnerabilities, 0 unsound and
-0 yanked dependencies**. The following unmaintained warnings remain and are
-retained deliberately.
+Last reviewed on 2026-12-09 with the CI audit workflow against the current
+RustSec advisory database: **0 vulnerabilities, 0 unsound and 0 yanked
+dependencies** after updating `serde` to `1.0.230`. The following unmaintained
+warnings remain and are retained deliberately.
 
 | Dependency | Relationship | Advisory | Retention rationale and owner |
 | --- | --- | --- | --- |
@@ -401,6 +401,7 @@ retained deliberately.
 | --- | --- |
 | `dotenv 0.15.0` to `dotenvy 0.15.7` | Removes the direct unmaintained dependency. Existing process environment variables keep precedence and a missing `.env` remains optional. |
 | `serde_json 1.0.154` to `1.0.157` | Fixes [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659). |
+| `serde 1.0.229` to `1.0.230` | `serde`, `serde_core` and `serde_derive` 1.0.229 were yanked. `1.0.230` is the non-yanked patch and clears the `--deny yanked` audit gate. |
 | Direct `chrono` use to `time 0.3.55` | Removes direct use of an unmaintained crate (RUSTSEC-2026-0543) without adding a package that is not already in the dependency graph. Error timestamps remain RFC 3339. |
 
 ### Reviewed but retained upgrade lines
