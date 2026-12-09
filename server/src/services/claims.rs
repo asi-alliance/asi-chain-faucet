@@ -18,7 +18,7 @@ pub(crate) trait ClaimNode {
     async fn prepare(&self, address: &str) -> Result<Vec<u8>>;
     fn deploy_id(&self, signed: &[u8]) -> Result<String>;
     async fn submit(&self, signed: &[u8]) -> Result<()>;
-    async fn status(&self, id: &str) -> Result<ClaimStatus>;
+    async fn status(&self, id: &str, saved: &[u8]) -> Result<ClaimStatus>;
 }
 
 pub(crate) enum ClaimStatus {
@@ -388,7 +388,10 @@ impl ClaimStore {
             if node.deploy_id(&reservation.signed)? != reservation.deploy_id {
                 return Err(anyhow::anyhow!("Corrupt claim journal").into());
             }
-            match node.status(&reservation.deploy_id).await? {
+            match node
+                .status(&reservation.deploy_id, &reservation.signed)
+                .await?
+            {
                 ClaimStatus::Pending => {
                     if let Some(refresh) = refresh {
                         if let Ok(remaining) = refresh.after.duration_since(SystemTime::now()) {
@@ -560,7 +563,7 @@ mod tests {
             anyhow::ensure!(!self.unknown.load(Ordering::SeqCst), "submission timed out");
             Ok(())
         }
-        async fn status(&self, _: &str) -> Result<ClaimStatus> {
+        async fn status(&self, _: &str, _: &[u8]) -> Result<ClaimStatus> {
             anyhow::ensure!(
                 !self.unavailable.load(Ordering::SeqCst),
                 "observer unavailable"
