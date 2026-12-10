@@ -8,6 +8,16 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 web_dir="$(cd "$script_dir/.." && pwd)"
 
+# Check that malformed origins are rejected before nginx renders the template.
+entrypoint="$web_dir/docker-entrypoint.d/10-faucet-origin.envsh"
+for invalid_origin in 'http://localhost:5055/base/' 'https://localhost?version=1' 'http://localhost:65536'; do
+    if result=$(FAUCET_API_ORIGIN="$invalid_origin" sh -c '. "$1"' sh "$entrypoint" 2>&1) ||
+        [[ "$result" != "FAUCET_API_ORIGIN must be "* ]]; then
+        echo "Expected the nginx entrypoint to reject $invalid_origin: $result" >&2
+        exit 1
+    fi
+done
+
 backend_port="${SMOKE_BACKEND_PORT:-18080}"
 frontend_port="${SMOKE_FRONTEND_PORT:-18081}"
 project_name="faucet-web-smoke-$$"
@@ -68,8 +78,28 @@ printf '%s' "$expected" > "$stub_dir/config"
 printf 'ready' > "$stub_dir/ready"
 
 # Bind to all host interfaces so the Docker Linux host gateway can reach it.
-"$python_bin" -m http.server "$backend_port" --bind 0.0.0.0 --directory "$stub_dir" \
-    >"$stub_dir/backend.log" 2>&1 &
+# Require the upstream Host on /config to exercise name-based backend routing.
+"$python_bin" - "$backend_port" "$stub_dir" >"$stub_dir/backend.log" 2>&1 <<'PY' &
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import sys
+
+port, directory = sys.argv[1:]
+expected_host = f"host.docker.internal:{port}"
+
+
+class BackendHandler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/config" and self.headers.get("Host") != expected_host:
+            self.send_error(421, f"Expected upstream Host: {expected_host}")
+            return
+        super().do_GET()
+
+
+handler = partial(BackendHandler, directory=directory)
+with ThreadingHTTPServer(("0.0.0.0", int(port)), handler) as server:
+    server.serve_forever()
+PY
 stub_pid=$!
 
 stub_url="http://127.0.0.1:${backend_port}/ready"

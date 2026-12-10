@@ -157,9 +157,11 @@ docker run --rm -p 3000:80 \
   asi-chain-faucet-web
 ```
 
-`FAUCET_API_ORIGIN` is an absolute `http://` or `https://` URL with an optional
-port. A trailing slash is normalized, and an empty value falls back to the
-default. A value without a supported scheme stops the container during startup.
+`FAUCET_API_ORIGIN` accepts an `http://` or `https://` origin with a host and
+an optional port. Trailing slashes are removed, and an empty value falls back
+to the default. A value with a path, query, fragment, or credentials stops
+the container during startup. HTTPS upstreams must present a certificate
+trusted by the container's CA bundle.
 The official nginx entrypoint renders `nginx.conf.template` when the container
 starts, so changing the upstream does not require a rebuild. Run the backend
 with `SERVER_HOST=0.0.0.0` and a `SERVER_PORT` matching the configured upstream.

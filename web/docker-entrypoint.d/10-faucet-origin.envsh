@@ -1,21 +1,21 @@
 #!/bin/sh
 # The official nginx entrypoint sources *.envsh files before rendering
-# templates. Supply the default, normalize the runtime upstream so a trailing
-# slash cannot produce // paths after nginx appends its own slash for the
-# /api/ location, and reject values nginx cannot proxy to.
+# templates. Validate the origin before it is substituted into proxy_pass.
 
-: "${FAUCET_API_ORIGIN:=http://host.docker.internal:40470}"
+export FAUCET_API_ORIGIN="${FAUCET_API_ORIGIN:-http://host.docker.internal:40470}"
 
-while [ "${FAUCET_API_ORIGIN%/}" != "$FAUCET_API_ORIGIN" ]; do
-    FAUCET_API_ORIGIN="${FAUCET_API_ORIGIN%/}"
-done
-
-case "$FAUCET_API_ORIGIN" in
-    http://*|https://*) ;;
-    *)
-        echo "FAUCET_API_ORIGIN must be an absolute http:// or https:// URL" >&2
+if ! FAUCET_API_ORIGIN=$(LC_ALL=C awk 'BEGIN {
+    origin = ENVIRON["FAUCET_API_ORIGIN"]
+    sub(/\/+$/, "", origin)
+    if (origin !~ /^https?:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\])(:[0-9]+)?$/)
         exit 1
-        ;;
-esac
-
-export FAUCET_API_ORIGIN
+    if (match(origin, /:[0-9]+$/)) {
+        port = substr(origin, RSTART + 1) + 0
+        if (port < 1 || port > 65535)
+            exit 1
+    }
+    print origin
+}'); then
+    echo "FAUCET_API_ORIGIN must be an http:// or https:// origin with a host and an optional port (1-65535)" >&2
+    exit 1
+fi
