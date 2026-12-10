@@ -47,9 +47,11 @@ uint256 precision. The client rejects a zero price or a maximum charge
 that exceeds uint256 before signing.
 Build with the committed `nightly-2026-02-09` toolchain and `Cargo.lock`.
 
-The backend reads environment variables and a `.env` file at startup. Monetary
-settings, required secrets and deploy parameters are validated before serving.
-Observer and validator connectivity is checked by actual requests.
+The backend reads environment variables and a `.env` file at startup. Process
+environment variables take precedence over values in `.env`, and a missing
+`.env` file is ignored. Monetary settings, required secrets and deploy
+parameters are validated before serving. Observer and validator connectivity is
+checked by actual requests.
 
 ---
 
@@ -842,7 +844,8 @@ Older faucet versions fail closed when reading the new refusal record.
 
 Reservations that could have been submitted require a node-reported `Failed`,
 `Expired` or `Finalized` to permit a new eligibility check. Elapsed time,
-missing status, observer failures and malformed journals preserve such claims.
+`Pending`, missing status, observer failures, incomplete expiry evidence and
+malformed journals preserve such claims.
 For `Finalized`, reconciliation uses the observer HTTP balance API to verify
 the inclusion block and then read the current finalized balance at a height
 at least as high as inclusion. This permits later claims after spending while
@@ -851,16 +854,67 @@ Reconciliation also checks available deploy detail and raises the existing
 `DeployFailed` alert for an execution or vault-transfer error. A rejected
 transfer remains canonically `Finalized`, so the inclusion-block balance guard
 still applies. This check runs on a claim retry and needs no background worker.
-The observer must support both HTTP endpoints:
+
+Claim reconciliation POSTs the persisted original signed deploy to
+`/api/deploy-finalization-status`. A deploy the observer has never seen then
+gets a fail-closed verdict judged against the observer's finalized floor,
+instead of an unconditional `Pending`. `Expired` releases the reservation only
+when it is proven the saved deploy can no longer execute:
+
+- A recorded terminal register verdict answers without a basis. The register
+  record is write-once canonical evidence; its display fields
+  (`rejection_count` and inclusion block) may be empty when the recorded
+  inclusion block is no longer DAG-visible, so they are not required to
+  release the reservation.
+- A reconciled verdict must include `basis_block_hash` (a full 64-character hex
+  block hash) and `basis_block_height`. The observer's `/api/status` must report
+  matching `shardId`, numeric `deployLifespan` and `maxParentDepth`, and a
+  nonnegative `lastFinalizedBlockNumber` at or above the basis.
+- The basis height must be strictly greater than
+  `validAfterBlockNumber + deployLifespan + maxParentDepth + 256`. The
+  `maxParentDepth` term is the node's citability horizon; `256` is its merge
+  floor-distance allowance. Keep the constant aligned with the node's
+  `MAX_FLOOR_DISTANCE_BLOCKS`: a larger value only delays release.
+- `maxParentDepth` equal to `2147483647` (`i32::MAX`) means unlimited
+  contestability and never proves expiry.
+
+The basis hash is retained for operator diagnosis; the release gate checks its
+shape, the finalized tip and the validity window against the node's shard
+parameters.
+
+Observer lag that leaves the basis at or below the bound, delayed inclusion,
+missing history, a missing or partial basis, unavailable chain parameters and
+malformed basis hashes all keep the reservation as `Pending`. Expiry is never
+inferred from elapsed wall-clock time. The faucet reuses the same journal and
+signed bytes while pending. `FAUCET_SHARD_ID`, when set, must also match the
+observer's reported shard before a basis is accepted. A network or shard
+mismatch is a reconciliation error: `/transfer` returns HTTP 503 and keeps the
+reservation. A journal that predates the compatibility snapshot has no recorded
+network id; the faucet compares only the observer's shard with the saved deploy
+and `FAUCET_SHARD_ID`.
+
+The observer must support these HTTP endpoints:
 
 - `/api/balance/{address}` for finalized balance reconciliation.
-- `/api/deploy-finalization-status/{id}` for deploy finalization status.
+- `GET /api/deploy-finalization-status/{id}` for signature-only deploy status.
+- `POST /api/deploy-finalization-status` with the saved signed deploy for
+  never-observed reconciliation.
+- `/api/status` for the chain parameters used to verify an expiry basis.
 
-An unknown deploy returns HTTP 200 `Pending`; HTTP 404 means the endpoint
-is unavailable or unsupported. A 404 is reported as an error when querying
-deploy status and fails existing-claim reconciliation with HTTP 503, keeping
-the reservation rather than masquerading as `Pending`.
-Inability to verify finalized balances also keeps the reservation.
+The POST endpoint and the `/api/status` chain parameters are served by
+f1r3node-rust builds that include the saved-deploy reconciliation
+([#1180](https://github.com/F1R3FLY-io/f1r3node-rust/pull/1180)); an older
+observer keeps the signature-only fallback.
+
+An unknown deploy returns HTTP 200 `Pending` from the signature-only endpoint;
+HTTP 404 means that endpoint is unavailable or unsupported. A 404 is reported as
+an error when querying deploy status and fails existing-claim reconciliation with
+HTTP 503, keeping the reservation rather than masquerading as `Pending`. If the
+POST reconciliation endpoint itself returns 404 or 405, the faucet falls back to
+the signature-only lookup, so a never-observed deploy on an older observer stays
+reserved until the observer is upgraded or an operator follows the recovery
+procedure. Other reconciliation errors also keep the reservation.
+Inability to verify finalized balances keeps the reservation.
 Initial balance reads use the exploratory API with its configured capacity retry
 budget. A transport failure, unavailable service, deadline or unimplemented RPC
 triggers one HTTP read at the latest finalized block. This applies to both
@@ -899,8 +953,9 @@ the procedure below instead of assuming a restart changes the pending deploy.
 
 A pending reservation keeps the recipient reserved. HTTP 200 from `/transfer`
 confirms submission, and a submission error also includes the saved deploy ID.
-Use the observer to establish whether the transfer finalized. Time alone is
-never proof that a deploy cannot execute.
+Use the observer to establish whether the transfer finalized. Time alone,
+`Pending`, or an unresolved expiry basis is never proof that a deploy cannot
+execute.
 
 A deploy queue's `Rejected` verdict is terminal for that queue only: the same
 signed deploy may still be finalized elsewhere, so the reservation is not
@@ -921,19 +976,23 @@ keeps the existing reservation until its outcome can be reconciled.
    newly prepared transfers. Keep journal backups access-restricted and
    avoid pasting `signed` into logs or tickets.
 2. Query the configured observer's
-   `/api/deploy-finalization-status/<deploy_id>` and `/api/deploy/<deploy_id>`.
-   Check observer synchronization, validator availability, deploy expiry and
-   any execution or vault-transfer errors. A 404 on finalization status means
-   the observer is unsupported; HTTP 200 `Pending` also covers unknown deploys
-   and does not prove a transfer was never sent.
+   `GET /api/deploy-finalization-status/<deploy_id>`,
+   `POST /api/deploy-finalization-status` with the saved signed deploy from the
+   journal, and `/api/deploy/<deploy_id>`. Check observer synchronization,
+   validator availability, deploy expiry and any execution or vault-transfer
+   errors. For a reconciled `Expired`, inspect `basis_block_hash` and
+   `basis_block_height` and compare them with `/api/status`. A 404 on signature-only
+   finalization status means the observer is unsupported; HTTP 200 `Pending`
+   also covers unknown deploys and does not prove a transfer was never sent.
 3. Restore the observer as needed. Restore the original validator, or configure
    compatible replacements in the validator arrays and restart the faucet.
    Retry `/transfer` for the same recipient to resubmit the same signed bytes.
    Older journal recovery also requires the observer's `/api/status` endpoint.
-   For `Failed` or `Expired`, the
-   next claim automatically checks eligibility again. For `Finalized`, the
-   next claim verifies the inclusion block and current finalized balance at
-   or beyond that height. Normal recovery requires no journal deletion.
+   For `Failed`, or an `Expired` backed by a
+   recorded register verdict or a complete verified basis, the next claim
+   automatically checks eligibility again. For `Finalized`, the next claim
+   verifies the inclusion block and current finalized balance at or beyond that
+   height. Normal recovery requires no journal deletion.
 4. Only the designated faucet/chain operator may remove a recipient `.json`
    as exceptional manual recovery, after verifying the chain outcome and that
    the old deploy cannot execute again. Stop **all** faucet instances sharing

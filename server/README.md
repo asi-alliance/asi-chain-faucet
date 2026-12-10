@@ -63,8 +63,14 @@ Review all three values together and check the effective ASI and atomic
 amounts in startup logs.
 
 The observer must serve `/api/balance/{address}` and
-`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
-as an error when querying deploy status. Keep
+`/api/deploy-finalization-status/{id}`. Claim recovery additionally sends the
+saved signed deploy to `POST /api/deploy-finalization-status` and verifies a
+reconciled expiry against `/api/status` (`deployLifespan`, `maxParentDepth` and
+`lastFinalizedBlockNumber`). These require a node build with saved-deploy
+reconciliation (f1r3node-rust #1180); an observer without the reconciliation
+endpoint keeps signature-only results, so a never-observed deploy remains
+pending, and missing finalization support is reported as an error when querying
+deploy status. Keep
 `FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
 [inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
 for claims that remain pending.
@@ -124,6 +130,7 @@ src/
 - Configure `OBSERVER_HOST`, `OBSERVER_GRPC_PORT` and `OBSERVER_HTTP_PORT`. Set `OBSERVER_GRPC_HOST` when the HTTP host is a load balancer and gRPC uses a direct observer.
 - Initial balance reads use gRPC, with one finalized HTTP balance read on transport or service unavailability. Claim reconciliation verifies the inclusion block and finalized height over HTTP.
 - Deploy status via `GET /api/deploy-finalization-status/{id}` (HTTP)
+- Saved-deploy reconciliation via `POST /api/deploy-finalization-status` (HTTP), with expiry evidence checked against `/api/status`
 
 ---
 
