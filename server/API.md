@@ -499,6 +499,11 @@ request from the journal and makes an observer `POST /api/deploy-finalization-st
 call. If that endpoint returns 404 or 405, it falls back to the observer's
 signature-only `GET /api/deploy-finalization-status/{id}`.
 
+The observer's `/api/status` must match the saved claim network and shard
+before a `Finalized`, `Failed` or `Expired` verdict can permit a new claim.
+Missing original identity in a legacy journal, or an identity mismatch, returns
+HTTP 503 and keeps the reservation.
+
 - `Finalized` requires an updated finalized balance at or beyond the deploy's
   inclusion before a new claim can proceed.
 - A canonical `Failed` or `Expired` allows a fresh eligibility check. An

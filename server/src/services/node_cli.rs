@@ -219,29 +219,25 @@ struct ReconciledFinalizationStatus {
 }
 
 impl ReconciledFinalizationStatus {
-    /// A complete basis is required for an independent expiry proof. A partial
-    /// basis is not proof, but it is also not a register lookup.
-    fn has_basis(&self) -> bool {
-        self.basis_block_hash.is_some() || self.basis_block_height.is_some()
-    }
-
-    fn into_finalization(self) -> DeployFinalizationStatus {
-        DeployFinalizationStatus {
-            state: self.state,
-            rejection_count: self.rejection_count,
-            latest_block_hash: self.latest_block_hash,
-            queue_state: None,
-            detail: self.detail,
-        }
+    fn into_parts(self) -> (DeployFinalizationStatus, Option<String>, Option<i64>) {
+        (
+            DeployFinalizationStatus {
+                state: self.state,
+                rejection_count: self.rejection_count,
+                latest_block_hash: self.latest_block_hash,
+                queue_state: None,
+                detail: self.detail,
+            },
+            self.basis_block_hash,
+            self.basis_block_height,
+        )
     }
 }
 
-/// The chain parameters needed to verify an expiry basis. The client's
-/// `NodeStatus` predates these fields, so read the same `/api/status` document
-/// into the subset reconciliation uses.
+/// The observer identity and chain parameters used to reconcile a saved claim.
 #[derive(Debug, serde::Deserialize)]
 struct ReconciliationChainStatus {
-    #[serde(rename = "networkId", default)]
+    #[serde(rename = "networkId")]
     network_id: String,
     #[serde(rename = "shardId")]
     shard_id: String,
@@ -320,17 +316,25 @@ impl NodeCliService {
     }
 
     async fn finalization_status(&self, id: &str) -> Result<DeployFinalizationStatus> {
-        let status = self.observer()?.deploy_finalization_status(id).await?
-            .with_context(|| format!(
-                "Observer {}:{} does not serve /api/deploy-finalization-status/{{id}} (HTTP 404); configure an observer that supports this endpoint",
-                self.config.observer_host, self.config.observer_http_port
-            ))?;
+        let status = self
+            .observer()?
+            .deploy_finalization_status(id)
+            .await?
+            .ok_or_else(|| self.missing_finalization_status())?;
         if status.state == "Pending" && status.latest_block_hash.is_none() {
             if let Some(rejection) = self.queue_rejection(id).await {
                 return Ok(rejection);
             }
         }
         Ok(status)
+    }
+
+    fn missing_finalization_status(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Observer {}:{} does not serve /api/deploy-finalization-status/{{id}} (HTTP 404); configure an observer that supports this endpoint",
+            self.config.observer_host,
+            self.config.observer_http_port
+        )
     }
 
     /// Queue-local verdicts are diagnostic only. An unavailable queue must
@@ -445,9 +449,10 @@ impl NodeCliService {
         let compatibility = match &prepared.compatibility {
             Some(compatibility) => compatibility,
             None => {
-                // Older journals predate the identity snapshot. Their deploys
-                // were signed for the default shard; the configured observer,
-                // already trusted for reconciliation, supplies the chain identity.
+                // Legacy journals lack a saved identity snapshot, and their deploys
+                // use the default shard. The observer supplies the identity for
+                // resubmission only. Releasing a reservation after a terminal
+                // verdict requires the saved snapshot or operator recovery.
                 let status =
                     read_node_status(&self.config.observer_host, self.config.observer_http_port)
                         .await
@@ -682,11 +687,44 @@ impl NodeCliService {
             .map(Some)
     }
 
-    async fn reconciliation_chain_status(
+    /// Fetch the register verdict through the same redirect-free client used
+    /// to verify the observer's identity.
+    async fn claim_register_status(
         &self,
         client: &reqwest::Client,
         endpoint: &Endpoint,
+        id: &str,
+    ) -> Result<DeployFinalizationStatus> {
+        let url = format!("{endpoint}/api/deploy-finalization-status/{id}");
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Observer finalization request to {url} failed"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(self.missing_finalization_status());
+        }
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer finalization status at {url} returned HTTP {}",
+            response.status()
+        );
+        response
+            .json()
+            .await
+            .context("Invalid observer finalization status")
+    }
+
+    async fn verified_claim_chain(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
+        deploy_shard: &str,
+        compatibility: Option<&TransferCompatibility>,
     ) -> Result<ReconciliationChainStatus> {
+        let original = compatibility
+            .filter(|snapshot| !snapshot.network_id.trim().is_empty())
+            .context("Saved claim is missing its original network identity")?;
         let url = format!("{endpoint}/api/status");
         let response = client
             .get(&url)
@@ -698,54 +736,42 @@ impl NodeCliService {
             "Observer status at {url} returned HTTP {}",
             response.status()
         );
-        response
+        let chain: ReconciliationChainStatus = response
             .json()
             .await
-            .context("Invalid observer status for expiry reconciliation")
-    }
-
-    /// A named basis is only evidence when the observer's own finalized tip is
-    /// at or above it and the deploy's validity window has provably closed.
-    /// Missing parameters, unlimited contestability and incomplete evidence all
-    /// fail closed.
-    async fn basis_proves_expiry(
-        &self,
-        client: &reqwest::Client,
-        endpoint: &Endpoint,
-        status: &ReconciledFinalizationStatus,
-        deploy: &DeployData,
-        compatibility: Option<&TransferCompatibility>,
-    ) -> Result<bool> {
-        let (Some(hash), Some(height)) = (&status.basis_block_hash, status.basis_block_height)
-        else {
-            return Ok(false);
-        };
-        if !is_block_hash(hash) || height < 0 {
-            return Ok(false);
-        }
-        let chain = self.reconciliation_chain_status(client, endpoint).await?;
-        if let Some(compatibility) = compatibility {
-            anyhow::ensure!(
-                chain.network_id == compatibility.network_id,
-                "Observer network does not match the saved claim"
-            );
-            anyhow::ensure!(
-                chain.shard_id == compatibility.shard_id,
-                "Observer shard does not match the saved claim"
-            );
-        }
-        // A journal that predates the compatibility snapshot has no recorded
-        // network id; only the deploy shard and the optional FAUCET_SHARD_ID
-        // pin can be compared.
+            .context("Invalid observer status for claim reconciliation")?;
         anyhow::ensure!(
-            chain.shard_id == deploy.shard_id,
-            "Observer shard does not match the saved deploy shard"
+            chain.network_id == original.network_id,
+            "Observer network does not match the saved claim"
+        );
+        anyhow::ensure!(
+            chain.shard_id == original.shard_id && chain.shard_id == deploy_shard,
+            "Observer shard does not match the saved claim and deploy"
         );
         if let Some(expected) = &self.config.expected_shard_id {
             anyhow::ensure!(
                 expected == &chain.shard_id,
                 "Observer shard does not match FAUCET_SHARD_ID"
             );
+        }
+        Ok(chain)
+    }
+
+    /// A named basis is only evidence when the observer's own finalized tip is
+    /// at or above it and the deploy's validity window has provably closed.
+    /// Missing parameters, unlimited contestability and incomplete evidence all
+    /// fail closed.
+    fn basis_proves_expiry(
+        hash: Option<&str>,
+        height: Option<i64>,
+        deploy: &DeployData,
+        chain: &ReconciliationChainStatus,
+    ) -> bool {
+        let (Some(hash), Some(height)) = (hash, height) else {
+            return false;
+        };
+        if !is_block_hash(hash) || height < 0 {
+            return false;
         }
         let (Some(lifespan), Some(depth), Some(finalized)) = (
             chain.deploy_lifespan,
@@ -754,18 +780,16 @@ impl NodeCliService {
                 .last_finalized_block_number
                 .filter(|height| *height >= 0),
         ) else {
-            return Ok(false);
+            return false;
         };
         let Some(bound) = expiry_bound(deploy.valid_after_block_number, lifespan, depth) else {
-            return Ok(false);
+            return false;
         };
-        Ok(height <= finalized && height > bound)
+        height <= finalized && height > bound
     }
 
     /// Reconcile a possibly submitted reservation with its saved signed deploy.
-    /// Only a terminal `Expired` with valid finalized-basis evidence (or a
-    /// recorded terminal register verdict) releases it; every unverifiable
-    /// answer stays `Pending`.
+    /// Terminal verdicts require an observer on the original network and shard.
     async fn claim_status(
         &self,
         id: &str,
@@ -782,13 +806,16 @@ impl NodeCliService {
         let (deploy_data, body) = observer_deploy(&prepared.signed)?;
         let endpoint = self.observer_endpoint()?;
         let client = Self::observer_http_client(&endpoint)?;
-        let Some(status) = self
+        let (status, basis_hash, basis_height) = match self
             .reconciled_finalization_status(&client, &endpoint, &body)
             .await?
-        else {
-            return self
-                .claim_status_from_finalization(id, self.finalization_status(id).await?)
-                .await;
+        {
+            Some(status) => status.into_parts(),
+            None => (
+                self.claim_register_status(&client, &endpoint, id).await?,
+                None,
+                None,
+            ),
         };
 
         if status.state == "Pending" && status.latest_block_hash.is_none() {
@@ -796,28 +823,30 @@ impl NodeCliService {
                 self.report_deploy_failure(id, &rejection);
             }
         }
-        if status.state == "Expired" && status.has_basis() {
-            // A basis names the finalized floor a never-observed verdict was
-            // judged against; verify it independently. A basis-less `Expired`
-            // can only be the node's write-once terminal register verdict,
-            // whose display fields (rejection count and latest inclusion) may
-            // legitimately be empty when the recorded inclusion block is no
-            // longer DAG-visible, so the verdict itself is terminal.
-            if !self
-                .basis_proves_expiry(
+        if matches!(status.state.as_str(), "Finalized" | "Failed" | "Expired") {
+            let chain = self
+                .verified_claim_chain(
                     &client,
                     &endpoint,
-                    &status,
-                    &deploy_data,
+                    &deploy_data.shard_id,
                     prepared.compatibility.as_ref(),
                 )
-                .await?
+                .await?;
+            // A register verdict has no basis. Either basis field on a
+            // reconciled expiry requires the full independent proof.
+            if status.state == "Expired"
+                && (basis_hash.is_some() || basis_height.is_some())
+                && !Self::basis_proves_expiry(
+                    basis_hash.as_deref(),
+                    basis_height,
+                    &deploy_data,
+                    &chain,
+                )
             {
                 return Ok(ClaimStatus::Pending);
             }
         }
-        self.claim_status_from_finalization(id, status.into_finalization())
-            .await
+        self.claim_status_from_finalization(id, status).await
     }
 
     async fn claim_status_from_finalization(
@@ -1977,6 +2006,7 @@ mod claim_tests {
     async fn reconciliation_alerts_on_vault_rejection_without_deploy_polling() {
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
             .route("/api/deploy-finalization-status/{id}", get(|| async {
                 Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
             }))
@@ -2030,9 +2060,11 @@ mod claim_tests {
 
     #[tokio::test]
     async fn missing_deploy_detail_does_not_override_finalized_status() {
-        let app = Router::new().route("/api/deploy-finalization-status/{id}", get(|| async {
-            Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
-        }));
+        let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
+            .route("/api/deploy-finalization-status/{id}", get(|| async {
+                Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2598,10 +2630,24 @@ mod claim_tests {
 
     #[tokio::test]
     async fn observers_without_reconciliation_keep_the_register_lookup() {
-        let app = Router::new().route(
-            "/api/deploy-finalization-status/{id}",
-            get(|| async { Json(serde_json::json!({"state": "Expired", "rejection_count": 0})) }),
-        );
+        let chain = Arc::new(Mutex::new(validator_status()));
+        let app = Router::new()
+            .route(
+                "/api/status",
+                get({
+                    let chain = chain.clone();
+                    move || {
+                        let status = chain.lock().unwrap().clone();
+                        async move { Json(status) }
+                    }
+                }),
+            )
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async {
+                    Json(serde_json::json!({"state": "Expired", "rejection_count": 0}))
+                }),
+            );
         let (port, observer) = serve(app).await;
         let node = observer_service(port);
         let prepared = prepared_transfer(String::new());
@@ -2609,12 +2655,33 @@ mod claim_tests {
             claim_status(&node, &prepared).await.unwrap(),
             ClaimStatus::Expired
         ));
+
+        chain.lock().unwrap()["networkId"] = "another-chain".into();
+        let error = claim_status(&node, &prepared)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(error.to_string().contains("Observer network"), "{error:#}");
+
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let saved = legacy_transfer(&prepared);
+        let error = ClaimNode::status(&node, &id, &saved)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(
+            error.to_string().contains("original network identity"),
+            "{error:#}"
+        );
         observer.abort();
     }
 
     #[tokio::test]
     async fn reconciliation_405_falls_back_to_the_register_lookup() {
         let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
             .route(
                 "/api/deploy-finalization-status",
                 get(|| async { Json(serde_json::json!({"state": "Pending"})) }),
@@ -2636,6 +2703,29 @@ mod claim_tests {
     }
 
     #[tokio::test]
+    async fn signature_only_claim_status_rejects_redirects() {
+        let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async { axum::response::Redirect::temporary("/other-status") }),
+            )
+            .route(
+                "/other-status",
+                get(|| async { Json(serde_json::json!({"state":"Expired","rejection_count":0})) }),
+            );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(error.to_string().contains("HTTP 307"), "{error:#}");
+        observer.abort();
+    }
+
+    #[tokio::test]
     async fn reconciliation_server_error_keeps_the_reservation() {
         let app = Router::new().route(
             "/api/deploy-finalization-status",
@@ -2650,41 +2740,65 @@ mod claim_tests {
     }
 
     #[tokio::test]
-    async fn legacy_journal_checks_the_observer_shard_without_a_network_snapshot() {
-        let basis_hash = "ab".repeat(32);
-        let reply = Arc::new(Mutex::new(finalization(
-            "Expired",
-            0,
-            None,
-            Some((&basis_hash, 307)),
-        )));
-        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+    async fn legacy_journal_rejects_terminal_verdicts_without_original_network_identity() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let mut foreign_network = chain_status(Some(30), Some(10), Some(400));
+        foreign_network["networkId"] = "another-chain".into();
+        let chain = Arc::new(Mutex::new(foreign_network));
         let captured = Arc::new(Mutex::new(None));
-        let (port, observer) = reconciliation_observer(reply, chain.clone(), captured).await;
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
         let mut node = observer_service(port);
-        node.config.expected_shard_id = None;
+        node.config.expected_shard_id = Some("root".into());
         let prepared = prepared_transfer(String::new());
         let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
             .unwrap()
             .id();
         let saved = legacy_transfer(&prepared);
 
-        // An old journal has no compatibility snapshot, so the observer's
-        // network is not compared. Its shard still is.
-        let mut foreign_network = chain_status(Some(30), Some(10), Some(400));
-        foreign_network["networkId"] = serde_json::json!("another-chain");
-        *chain.lock().unwrap() = foreign_network;
+        // An unresolved observation can still keep the legacy claim pending.
         assert!(matches!(
             ClaimNode::status(&node, &id, &saved).await.unwrap(),
-            ClaimStatus::Expired
+            ClaimStatus::Pending
         ));
 
-        let mut foreign_shard = chain_status(Some(30), Some(10), Some(400));
-        foreign_shard["shardId"] = serde_json::json!("another-shard");
-        *chain.lock().unwrap() = foreign_shard;
-        let error = ClaimNode::status(&node, &id, &saved).await.err().unwrap();
-        assert!(error.to_string().contains("shard"), "{error:#}");
+        let basis_hash = "ab".repeat(32);
+        let inclusion = "ef".repeat(32);
+        for (state, block, basis) in [
+            ("Expired", None, Some((basis_hash.as_str(), 307))),
+            ("Expired", None, None),
+            ("Failed", None, None),
+            ("Finalized", Some(inclusion.as_str()), None),
+        ] {
+            *reply.lock().unwrap() = finalization(state, 0, block, basis);
+            let error = ClaimNode::status(&node, &id, &saved)
+                .await
+                .err()
+                .expect("expected reconciliation error");
+            assert!(
+                error.to_string().contains("original network identity"),
+                "{state}: {error:#}"
+            );
+        }
+
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&basis_hash, 307)));
+        let root = std::env::temp_dir().join(format!("faucet-claims-{}", uuid::Uuid::new_v4()));
+        let claims = crate::services::claims::ClaimStore::open(&root, "A")
+            .await
+            .unwrap();
+        let path = root.join("41").join("recipient.json");
+        let journal =
+            serde_json::to_vec(&serde_json::json!({"amount":"10", "deploy_id":id, "signed":saved}))
+                .unwrap();
+        std::fs::write(&path, &journal).unwrap();
+        let amount = num_bigint::BigUint::from(10_u8);
+        assert!(matches!(
+            claims.claim(&node, "recipient", &amount, &amount).await,
+            Err(crate::services::claims::ClaimError::Unavailable(error))
+                if error.to_string().contains("original network identity")
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), journal);
         observer.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
