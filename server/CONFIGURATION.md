@@ -905,8 +905,18 @@ evidence that a deploy cannot execute, so age alone never releases a claim.
 Claim reconciliation POSTs the persisted original signed deploy to
 `/api/deploy-finalization-status`. A deploy the observer has never seen then
 gets a fail-closed verdict judged against the observer's finalized floor,
-instead of an unconditional `Pending`. `Expired` releases the reservation only
-when it is proven the saved deploy can no longer execute:
+instead of an unconditional `Pending`. Before accepting `Finalized`, `Failed`
+or `Expired`, the faucet verifies the observer's `networkId` and `shardId`
+against the saved compatibility snapshot and checks the signed deploy's shard
+and `FAUCET_SHARD_ID` when configured. This applies to terminal verdicts from
+both the reconciliation endpoint and the signature-only register lookup.
+Missing or mismatched identity returns HTTP 503 and retains the reservation.
+Legacy entries without the original network snapshot require
+[operator recovery](#inspecting-and-recovering-a-stuck-reservation) to resolve a
+terminal verdict.
+
+`Expired` allows a fresh eligibility check only when the verified observer
+establishes that the saved deploy can no longer execute:
 
 - A recorded terminal register verdict answers without a basis. The register
   record is write-once canonical evidence; its display fields
@@ -915,7 +925,7 @@ when it is proven the saved deploy can no longer execute:
   release the reservation.
 - A reconciled verdict must include `basis_block_hash` (a full 64-character hex
   block hash) and `basis_block_height`. The observer's `/api/status` must report
-  matching `shardId`, numeric `deployLifespan` and `maxParentDepth`, and a
+  numeric `deployLifespan` and `maxParentDepth`, and a
   nonnegative `lastFinalizedBlockNumber` at or above the basis.
 - The basis height must be strictly greater than
   `validAfterBlockNumber + deployLifespan + maxParentDepth + 256`. The
@@ -929,16 +939,10 @@ The basis hash is retained for operator diagnosis; the release gate checks its
 shape, the finalized tip and the validity window against the node's shard
 parameters.
 
-Observer lag that leaves the basis at or below the bound, delayed inclusion,
-missing history, a missing or partial basis, unavailable chain parameters and
-malformed basis hashes all keep the reservation as `Pending`. Expiry is never
-inferred from elapsed wall-clock time. The faucet reuses the same journal and
-signed bytes while pending. `FAUCET_SHARD_ID`, when set, must also match the
-observer's reported shard before a basis is accepted. A network or shard
-mismatch is a reconciliation error: `/transfer` returns HTTP 503 and keeps the
-reservation. A journal that predates the compatibility snapshot has no recorded
-network id; the faucet compares only the observer's shard with the saved deploy
-and `FAUCET_SHARD_ID`.
+Observer lag, delayed inclusion, and missing history can leave the reservation
+pending. A partial or malformed expiry basis, a basis at or below the bound,
+or unavailable expiry parameters also keep the reservation pending. The faucet
+reuses the same journal and signed bytes while pending.
 
 The observer must support these HTTP endpoints:
 
@@ -946,7 +950,8 @@ The observer must support these HTTP endpoints:
 - `GET /api/deploy-finalization-status/{id}` for signature-only deploy status.
 - `POST /api/deploy-finalization-status` with the saved signed deploy for
   never-observed reconciliation.
-- `/api/status` for the chain parameters used to verify an expiry basis.
+- `/api/status` for network and shard verification on terminal verdicts and
+  the chain parameters used to verify an expiry basis.
 
 The POST endpoint and the `/api/status` chain parameters are served by
 f1r3node-rust builds that include the saved-deploy reconciliation
@@ -1063,12 +1068,12 @@ keeps the existing reservation until its outcome can be reconciled.
 3. Restore the observer as needed. Restore the original validator, or configure
    compatible replacements in the validator arrays and restart the faucet.
    Retry `/transfer` for the same recipient to resubmit the same signed bytes.
-   Older journal recovery also requires the observer's `/api/status` endpoint.
-   For `Failed`, or an `Expired` backed by a
-   recorded register verdict or a complete verified basis, the next claim
-   automatically checks eligibility again. For `Finalized`, the next claim
-   verifies the inclusion block and current finalized balance at or beyond that
-   height. Normal recovery requires no journal deletion.
+   The faucet checks terminal verdicts against the network and shard recorded
+   in the reservation. With a matching identity, `Failed` or `Expired` allows
+   a fresh eligibility check. For `Finalized`, the next claim verifies the
+   inclusion block and current finalized balance at or beyond that height.
+   If the journal has no original network snapshot, use the manual recovery
+   procedure in the next step after establishing the original chain and outcome.
 4. Only the designated faucet/chain operator may remove a recipient `.json`
    as exceptional manual recovery, after verifying the chain outcome and that
    the old deploy cannot execute again. Stop **all** faucet instances sharing

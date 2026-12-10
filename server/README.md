@@ -70,11 +70,13 @@ reconciled expiry against `/api/status` (`deployLifespan`, `maxParentDepth` and
 reconciliation (f1r3node-rust #1180); an observer without the reconciliation
 endpoint keeps signature-only results, so a never-observed deploy remains
 pending, and missing finalization support is reported as an error when querying
-deploy status. Keep
-`FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
+deploy status. The faucet checks the observer's network and shard against the
+saved claim before accepting a terminal verdict. Keep `FAUCET_CLAIMS_DIR` and
+`FAUCET_NETWORK_ID` stable across upgrades. See
 [inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
-for claims that remain pending. Existing journals need no migration: entries
-written before `reserved_at` was added are aged from the journal file time.
+for claims that remain pending and legacy reservations without an original
+network snapshot. Entries written before `reserved_at` was added are aged from
+the journal file time.
 Review `FAUCET_CLAIM_OVERDUE_SEC` (default 1800 seconds) for the pending-claim
 alert threshold.
 

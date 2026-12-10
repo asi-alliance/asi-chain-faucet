@@ -117,12 +117,15 @@ deploy. The faucet verifies a reconciled expiry against `/api/status`
 a node build with saved-deploy reconciliation (f1r3node-rust #1180); an observer
 without the reconciliation endpoint keeps signature-only results, so a
 never-observed deploy remains pending, and missing finalization support is
-reported as an error when querying deploy status. Preserve `FAUCET_CLAIMS_DIR` and
-`FAUCET_NETWORK_ID` across upgrades. Follow the
+reported as an error when querying deploy status. Before accepting a terminal
+verdict, the faucet checks the observer's network and shard against the saved
+claim. Preserve `FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` across upgrades. For
+legacy reservations without an original network snapshot or claims that stay
+pending, follow the
 [reservation recovery procedure](server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
 before changing any journal files. `FAUCET_CLAIM_OVERDUE_SEC` (default 1800
-seconds) controls when a retried pending claim raises an alert; existing
-journals are aged from their file time and need no migration.
+seconds) controls when a retried pending claim raises an alert. Journals that
+predate `reserved_at` are aged from their file time.
 
 ### Running the Frontend
 
