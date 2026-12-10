@@ -44,7 +44,9 @@ impl ErrorResponse {
         Self {
             error,
             details,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| "unknown".to_string()),
             deploy_id: None,
             cause: None,
         }
