@@ -849,12 +849,15 @@ Before each submission, `/api/status` on the configured HTTP port must respond
 directly and report a ready, writable validator with the same
 `networkId`, `shardId`, `version.api` and
 `nativeTokenDecimals` recorded during preparation. The node software version
-may differ. Older journals without that identity snapshot use the configured
-observer's `/api/status` as the trusted chain/protocol identity and require
-the default `root` shard used by the old signing path. If that status cannot
-be verified, recovery fails closed. Keep the observer on the original chain
-when rotating validators. `FAUCET_NETWORK_ID` is a local journal namespace,
-not a substitute for the node's network ID.
+may differ. For legacy journals without a saved identity snapshot, the faucet
+uses the configured observer's `/api/status` only to verify validators for
+resubmission. These deploys were signed for the default `root` shard. If the
+observer status cannot be verified, the faucet stops the resubmission. A
+terminal verdict on a legacy reservation requires
+[operator recovery](#inspecting-and-recovering-a-stuck-reservation).
+Keep the observer on the original chain when rotating validators.
+`FAUCET_NETWORK_ID` is the faucet's local journal namespace. The compatibility
+check uses the node's `networkId`.
 
 Failover within a submission sends identical signed bytes to each validator.
 Each validator applies its admission rules, including its minimum Phlo price
@@ -952,6 +955,10 @@ The observer must support these HTTP endpoints:
   never-observed reconciliation.
 - `/api/status` for network and shard verification on terminal verdicts and
   the chain parameters used to verify an expiry basis.
+
+Configure the observer and any reverse proxy to serve both deploy finalization
+status endpoints and `/api/status` directly. Claim reconciliation rejects HTTP
+redirects from these endpoints, returns HTTP 503 and retains the reservation.
 
 The POST endpoint and the `/api/status` chain parameters are served by
 f1r3node-rust builds that include the saved-deploy reconciliation

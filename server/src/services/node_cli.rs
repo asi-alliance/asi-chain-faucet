@@ -449,9 +449,10 @@ impl NodeCliService {
         let compatibility = match &prepared.compatibility {
             Some(compatibility) => compatibility,
             None => {
-                // Older journals predate the identity snapshot. Their deploys
-                // were signed for the default shard; the configured observer,
-                // already trusted for reconciliation, supplies the chain identity.
+                // Legacy journals lack a saved identity snapshot, and their deploys
+                // use the default shard. The observer supplies the identity for
+                // resubmission only. Releasing a reservation after a terminal
+                // verdict requires the saved snapshot or operator recovery.
                 let status =
                     read_node_status(&self.config.observer_host, self.config.observer_http_port)
                         .await
