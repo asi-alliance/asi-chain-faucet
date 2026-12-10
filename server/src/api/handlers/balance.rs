@@ -25,7 +25,11 @@ pub async fn balance_handler(
             .into_response()
     })?;
 
-    let node_cli_service = NodeCliService::new(state.config.clone(), state.alerts.clone());
+    let node_cli_service = NodeCliService::new(
+        state.config.clone(),
+        state.alerts.clone(),
+        state.metrics.clone(),
+    );
     match node_cli_service.get_balance(&address).await {
         Ok(balance) => {
             info!(

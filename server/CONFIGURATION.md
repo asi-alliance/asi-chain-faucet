@@ -504,6 +504,32 @@ ALERT_ENVIRONMENT=staging
 
 ---
 
+#### FAUCET_CLAIM_OVERDUE_SEC
+
+```bash
+FAUCET_CLAIM_OVERDUE_SEC=1800
+```
+
+**Description:** Age, in seconds, at which a still-pending reservation raises a
+`Pending claim overdue` alert and is counted in the overdue metric.
+
+**Format:** Positive integer seconds. An invalid value prevents startup.
+
+**Default:** `1800` (30 minutes)
+
+**Validation:** Must be greater than 0. A value of `0` stops startup; an
+unparseable value falls back to the documented default like other optional
+integer settings.
+
+**Behavior:** The threshold is evaluated only when an existing reservation is
+reconciled during a claim retry; the backend has no background claim poller.
+Alerts use the existing `ALERT_THROTTLE_SEC` window per event kind. The
+threshold never releases the reservation and never admits a new claim. Follow
+the [manual recovery guide](#inspecting-and-recovering-a-stuck-reservation)
+when the alert fires.
+
+---
+
 ## Critical Error Alerts
 
 When enabled, the service posts these events to a Mattermost channel:
@@ -513,6 +539,7 @@ When enabled, the service posts these events to a Mattermost channel:
 | `No reachable nodes` | A transfer request is handled and none of the configured validator nodes reports readiness |
 | `Transfer deploy failed` | The transfer deploy to a validator node returns an error |
 | `Deploy failed` | Deploy polling reports execution failure, expiry, or a rejected vault transfer; finalized-claim reconciliation also reports execution or vault-transfer errors from available deploy detail |
+| `Pending claim overdue` | A reservation is still `Pending` when retried after `FAUCET_CLAIM_OVERDUE_SEC`; the message includes the deploy ID, age, threshold and a link to the manual recovery guide |
 
 Other failures stay in the logs, including balance query failures, deploy status failures, startup and configuration errors, and user validation errors.
 
@@ -558,6 +585,7 @@ FAUCET_AMOUNT=10000
 FAUCET_MAX_BALANCE=20000
 FAUCET_CLAIMS_DIR=.faucet-claims
 FAUCET_NETWORK_ID=default
+FAUCET_CLAIM_OVERDUE_SEC=1800
 PRIVATE_KEY=<your_private_key>
 
 # Validator Nodes
@@ -618,7 +646,9 @@ Startup validation covers the following settings:
    units. Payout size is independent of the pre-claim eligibility ceiling.
 3. **Deploy parameters:** `DEPLOY_CHECK_INTERVAL_SEC` and `DEPLOY_PHLO_LIMIT`
    must be positive.
-4. **Conditional secret:** `MATTERMOST_WEBHOOK_URL` must be non-empty when
+4. **Overdue threshold:** When set, `FAUCET_CLAIM_OVERDUE_SEC` must be a positive
+   integer in seconds.
+5. **Conditional secret:** `MATTERMOST_WEBHOOK_URL` must be non-empty when
    `ALERTS_ENABLED=true`.
 
 The validator host and port arrays must be non-empty, parseable and have equal
@@ -644,6 +674,10 @@ Error: FAUCET_AMOUNT must be greater than 0
 
 ```
 Error: MATTERMOST_WEBHOOK_URL environment variable is required when ALERTS_ENABLED=true
+```
+
+```
+Error: FAUCET_CLAIM_OVERDUE_SEC must be a positive integer in seconds
 ```
 
 ---
@@ -793,6 +827,13 @@ before submission. Concurrent requests return 409 while that lock is held.
 Pending retries may resubmit the **same signed bytes**. Success or submission
 failure includes the existing deploy ID for status polling. The journal
 retains the reservation across submission failures, restart and cancellation.
+Each newly journaled reservation also records `reserved_at`, the time its signed
+deploy was first prepared. Retries and restarts keep that original value, so
+the reported age cannot shrink. Journals written before the field existed omit
+it: their age is measured from the journal file's last modification time, or
+treated as the oldest possible origin if that time is unavailable. `reserved_at`
+is advisory for alerting and metrics. It never changes admission, releases a
+reservation or permits a fresh deploy.
 The saved gRPC endpoint is tried first when the current `NODE_HOSTS`,
 `NODE_GRPC_PORTS` and `NODE_HTTP_PORTS` inventory maps it to one HTTP port.
 If the service cannot verify the saved endpoint or submit the deploy there,
@@ -854,6 +895,12 @@ Reconciliation also checks available deploy detail and raises the existing
 `DeployFailed` alert for an execution or vault-transfer error. A rejected
 transfer remains canonically `Finalized`, so the inclusion-block balance guard
 still applies. This check runs on a claim retry and needs no background worker.
+When such a retry observes the saved deploy as still `Pending` and the
+reservation is at or beyond `FAUCET_CLAIM_OVERDUE_SEC`, the faucet raises the
+`Pending claim overdue` alert. The message carries the deploy ID, current age,
+threshold and the recovery guide link, and is throttled per event kind by
+`ALERT_THROTTLE_SEC`. The reservation remains untouched: elapsed time is never
+evidence that a deploy cannot execute, so age alone never releases a claim.
 
 Claim reconciliation POSTs the persisted original signed deploy to
 `/api/deploy-finalization-status`. A deploy the observer has never seen then
@@ -949,6 +996,32 @@ valid token amount was intended as atomic units. Existing journals retain their 
 amount and signed bytes after a configuration correction; inspect them using
 the procedure below instead of assuming a restart changes the pending deploy.
 
+### Claim metrics
+
+The server records process-local metrics and writes a changed snapshot to the
+`info` log no more often than once every 60 seconds:
+
+| Log field | Type | Meaning |
+|-----------|------|---------|
+| `pending_claim_age_seconds` | gauge | Age of the most recently observed pending reservation |
+| `pending_claim_max_age_seconds` | gauge | Highest pending-reservation age observed since process start |
+| `pending_claim_observations_total` | counter | Pending reservations observed during reconciliation |
+| `overdue_pending_claim_observations_total` | counter | Pending observations at or beyond `FAUCET_CLAIM_OVERDUE_SEC` |
+| `deploy_failures_total` | counter | Execution failures, expiries and rejected vault transfers observed |
+| `deploy_submission_failures_total` | counter | Submissions that no validator confirmed after failover, including temporary admission refusals |
+
+Collect these fields from the existing structured log pipeline. There is no
+HTTP metrics endpoint: the service has no authenticated administrative
+listener, and claim state is not exposed anonymously. Metrics reset on process
+restart and are not persisted; the journal is the durable source of truth.
+The deploy-failure counter records observations, so repeated polls of the same
+failed deploy can increment it. Queue-local rejections raise an alert while
+the reservation remains pending.
+Pending-age metrics and overdue alerts are evaluated only when a pending
+reservation is reconciled during a retry, so a claim with no further traffic is
+not reported until its next retry. Configure `FAUCET_CLAIM_OVERDUE_SEC` for the
+operational age that should raise the `Pending claim overdue` alert.
+
 ### Inspecting and recovering a stuck reservation
 
 A pending reservation keeps the recipient reserved. HTTP 200 from `/transfer`
@@ -970,7 +1043,10 @@ keeps the existing reservation until its outcome can be reconciled.
 1. Identify the recipient and deploy ID from the claim response or error log.
    Files live at `FAUCET_CLAIMS_DIR/<hex-encoded FAUCET_NETWORK_ID>/<address>.json`.
    For refusal records, inspect the reservation under `refused`.
-   Inspect `deploy_id` and `amount` (atomic units). `signed` holds
+   Inspect `deploy_id` and `amount` (atomic units). `reserved_at` records when
+   the deploy was first prepared. For legacy journals, age comes from the file
+   modification time, with the Unix epoch as the fallback for an unavailable
+   or earlier timestamp. `signed` holds
    the serialized prepared transfer, including the original validator endpoint
    and exact signed deploy bytes, plus a chain/protocol identity snapshot in
    newly prepared transfers. Keep journal backups access-restricted and
@@ -1017,6 +1093,7 @@ FAUCET_TOKEN_DECIMALS=18
 FAUCET_AMOUNT=10000
 FAUCET_MAX_BALANCE=20000
 FAUCET_NETWORK_ID=ASItestnet-native18-2026-11-11
+FAUCET_CLAIM_OVERDUE_SEC=1800
 ```
 
 This sends 10,000 ASI per claim. The 20,000 ASI eligibility threshold becomes

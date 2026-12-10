@@ -199,6 +199,13 @@ validator while retrying a saved claim, the faucet returns
 `deploy_submission_unknown` when an earlier submission may have succeeded.
 On an unknown submission outcome, the web UI fills the TX status check with
 the original `deploy_id` and shows the transfer error.
+Elapsed time is not a deploy status. A reservation that remains `Pending`
+continues to return its original `deploy_id` after `FAUCET_CLAIM_OVERDUE_SEC`;
+the server only raises a throttled operator alert and records the overdue
+observation. It never releases the reservation or admits a new claim based on
+age. Follow the
+[manual recovery guide](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
+when a pending claim is overdue.
 
 **Validation Rules:**
 

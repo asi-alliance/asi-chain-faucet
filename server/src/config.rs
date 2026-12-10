@@ -1,9 +1,13 @@
 use crate::utils::{tokens_to_units, NodeSocket};
+use anyhow::Context;
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
+
+pub(crate) const DEFAULT_CLAIM_OVERDUE_SEC: NonZeroU64 = NonZeroU64::new(1_800).unwrap();
 
 /// Wrapper for values that must never reach logs. `Debug` prints `***`,
 /// so secrets stay masked in `debug!("Server config = {:?}", config)`.
@@ -35,6 +39,9 @@ pub struct AppConfig {
     pub claims_directory: std::path::PathBuf,
     pub network_id: String,
     pub expected_shard_id: Option<String>,
+    /// Age at which a pending reservation raises an overdue alert. Elapsed
+    /// time never releases the reservation.
+    pub claim_overdue_sec: NonZeroU64,
 
     pub node_sockets: Vec<NodeSocket>,
     /// `host:http_port` list, rendered once at startup for alert context.
@@ -103,6 +110,7 @@ impl AppConfig {
                 .into(),
             network_id: env::var("FAUCET_NETWORK_ID").unwrap_or_else(|_| "default".into()),
             expected_shard_id: Self::parse_env_non_empty("FAUCET_SHARD_ID"),
+            claim_overdue_sec: parse_claim_overdue_sec(env::var("FAUCET_CLAIM_OVERDUE_SEC"))?,
 
             node_sockets,
             node_hosts_display,
@@ -263,6 +271,17 @@ fn validate_faucet_amounts(
     Ok(())
 }
 
+fn parse_claim_overdue_sec(value: Result<String, env::VarError>) -> anyhow::Result<NonZeroU64> {
+    match value {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .context("FAUCET_CLAIM_OVERDUE_SEC must be a positive integer in seconds"),
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_CLAIM_OVERDUE_SEC),
+        Err(error) => Err(error).context("Failed to read FAUCET_CLAIM_OVERDUE_SEC"),
+    }
+}
+
 pub fn is_eligible(balance: &str, ceiling: &num_bigint::BigUint) -> anyhow::Result<bool> {
     let raw = node_cli::vault::parse_amount(balance)?;
     anyhow::ensure!(raw.to_string() == balance, "Noncanonical balance");
@@ -302,6 +321,26 @@ mod amount_tests {
         }
         let overflow = (num_bigint::BigUint::from(1u32) << 256usize).to_string();
         assert!(super::parse_faucet_amounts(&overflow, "20000", 18).is_err());
+    }
+
+    #[test]
+    fn overdue_threshold_defaults_only_when_unset() {
+        use super::parse_claim_overdue_sec;
+
+        assert_eq!(
+            parse_claim_overdue_sec(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .get(),
+            1800
+        );
+        assert_eq!(
+            parse_claim_overdue_sec(Ok(" 90 ".into())).unwrap().get(),
+            90
+        );
+        for value in ["0", "-1", "", "2m", "18446744073709551616"] {
+            let error = parse_claim_overdue_sec(Ok(value.into())).unwrap_err();
+            assert!(error.to_string().contains("FAUCET_CLAIM_OVERDUE_SEC"));
+        }
     }
 
     #[test]
