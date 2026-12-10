@@ -513,7 +513,7 @@ FAUCET_CLAIM_OVERDUE_SEC=1800
 **Description:** Age, in seconds, at which a still-pending reservation raises a
 `Pending claim overdue` alert and is counted in the overdue metric.
 
-**Format:** Positive integer seconds
+**Format:** Positive integer seconds. An invalid value prevents startup.
 
 **Default:** `1800` (30 minutes)
 
@@ -646,8 +646,8 @@ Startup validation covers the following settings:
    units. Payout size is independent of the pre-claim eligibility ceiling.
 3. **Deploy parameters:** `DEPLOY_CHECK_INTERVAL_SEC` and `DEPLOY_PHLO_LIMIT`
    must be positive.
-4. **Overdue threshold:** `FAUCET_CLAIM_OVERDUE_SEC` must be positive when it
-   is set to a parseable integer.
+4. **Overdue threshold:** When set, `FAUCET_CLAIM_OVERDUE_SEC` must be a positive
+   integer in seconds.
 5. **Conditional secret:** `MATTERMOST_WEBHOOK_URL` must be non-empty when
    `ALERTS_ENABLED=true`.
 
@@ -677,7 +677,7 @@ Error: MATTERMOST_WEBHOOK_URL environment variable is required when ALERTS_ENABL
 ```
 
 ```
-Error: FAUCET_CLAIM_OVERDUE_SEC must be greater than 0
+Error: FAUCET_CLAIM_OVERDUE_SEC must be a positive integer in seconds
 ```
 
 ---
@@ -1008,12 +1008,15 @@ The server records process-local metrics and writes a changed snapshot to the
 | `pending_claim_observations_total` | counter | Pending reservations observed during reconciliation |
 | `overdue_pending_claim_observations_total` | counter | Pending observations at or beyond `FAUCET_CLAIM_OVERDUE_SEC` |
 | `deploy_failures_total` | counter | Execution failures, expiries and rejected vault transfers observed |
-| `deploy_submission_failures_total` | counter | Submission attempts that no validator confirmed |
+| `deploy_submission_failures_total` | counter | Submissions that no validator confirmed after failover, including temporary admission refusals |
 
 Collect these fields from the existing structured log pipeline. There is no
 HTTP metrics endpoint: the service has no authenticated administrative
 listener, and claim state is not exposed anonymously. Metrics reset on process
 restart and are not persisted; the journal is the durable source of truth.
+The deploy-failure counter records observations, so repeated polls of the same
+failed deploy can increment it. Queue-local rejections raise an alert while
+the reservation remains pending.
 Pending-age metrics and overdue alerts are evaluated only when a pending
 reservation is reconciled during a retry, so a claim with no further traffic is
 not reported until its next retry. Configure `FAUCET_CLAIM_OVERDUE_SEC` for the
@@ -1041,8 +1044,9 @@ keeps the existing reservation until its outcome can be reconciled.
    Files live at `FAUCET_CLAIMS_DIR/<hex-encoded FAUCET_NETWORK_ID>/<address>.json`.
    For refusal records, inspect the reservation under `refused`.
    Inspect `deploy_id` and `amount` (atomic units). `reserved_at` records when
-   the deploy was first prepared; legacy journals omit it and can be aged from
-   the file modification time. `signed` holds
+   the deploy was first prepared. For legacy journals, age comes from the file
+   modification time, with the Unix epoch as the fallback for an unavailable
+   or earlier timestamp. `signed` holds
    the serialized prepared transfer, including the original validator endpoint
    and exact signed deploy bytes, plus a chain/protocol identity snapshot in
    newly prepared transfers. Keep journal backups access-restricted and

@@ -903,7 +903,11 @@ impl NodeCliService {
             "FAUCET: Deploy {} ended in state {}: {}",
             id, status.state, reason
         );
-        self.metrics.record_deploy_failure();
+        // A queue-local rejection can be observed while the same deploy is
+        // still pending elsewhere.
+        if matches!(status.state.as_str(), "Failed" | "Expired") {
+            self.metrics.record_deploy_failure();
+        }
         self.alerts.notify(
             AlertEvent::new(AlertKind::DeployFailed, reason)
                 .with_context("deploy_id", id)
@@ -1006,12 +1010,12 @@ impl crate::services::claims::ClaimNode for NodeCliService {
         self.submit_prepared(&prepared, &deploy)
             .await
             .inspect_err(|error| {
+                self.metrics.record_deploy_submission_failure();
                 if !matches!(
                     error.downcast_ref::<node_cli::Error>(),
                     Some(node_cli::Error::DeployAdmissionRefused { reason, .. })
                         if temporary_admission_refusal(*reason)
                 ) {
-                    self.metrics.record_deploy_submission_failure();
                     self.alerts.notify(
                         AlertEvent::new(AlertKind::TransferDeployFailed, format!("{error:#}"))
                             .with_context("deploy_id", deploy.id()),
@@ -1499,6 +1503,7 @@ mod claim_tests {
             error.downcast_ref::<node_cli::Error>(),
             Some(node_cli::Error::Grpc { .. })
         ));
+        assert_eq!(node.metrics.snapshot().deploy_submission_failures_total, 1);
 
         let node = submission_service(&[&replacement]);
         let error = ClaimNode::submit(&node, &saved).await.unwrap_err();
@@ -1509,6 +1514,7 @@ mod claim_tests {
                 ..
             })
         ));
+        assert_eq!(node.metrics.snapshot().deploy_submission_failures_total, 1);
         assert_eq!(
             *original.submitted.lock().unwrap(),
             vec![prepared.signed.clone()]
@@ -1585,6 +1591,7 @@ mod claim_tests {
         assert!(text.contains(&id), "{text}");
         let info = node.get_deploy_info(id).await.unwrap();
         assert_eq!(info.finalization.state, "Rejected");
+        assert_eq!(node.metrics.snapshot().deploy_failures_total, 0);
         assert_eq!(
             info.finalization.detail.as_deref(),
             Some("Term failed validation")
@@ -2017,6 +2024,7 @@ mod claim_tests {
         assert!(text.contains("Deploy failed"));
         assert!(text.contains("Insufficient funds"));
         assert!(text.contains(&id));
+        assert_eq!(node.metrics.snapshot().deploy_failures_total, 1);
         server.abort();
     }
 

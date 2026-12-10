@@ -2,6 +2,7 @@
 //! Locks are advisory OS locks, shared by processes using the same local volume.
 use super::metrics::Metrics;
 use super::node_cli::{ConfirmedRefusals, QueueCause};
+use crate::config::DEFAULT_CLAIM_OVERDUE_SEC;
 use anyhow::{Context, Result};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -307,7 +308,7 @@ impl ClaimStore {
         Ok(Self {
             directory,
             slots: persistence_slots(),
-            overdue_after: Duration::from_secs(1800),
+            overdue_after: Duration::from_secs(DEFAULT_CLAIM_OVERDUE_SEC.get()),
             alerts: None,
             metrics: Arc::new(Metrics::new()),
             #[cfg(test)]
@@ -445,15 +446,6 @@ impl ClaimStore {
                     expired,
                 ),
             };
-            if reservation.reserved_at.is_none() {
-                // Age never releases the reservation. An unavailable file time
-                // is treated as the oldest possible origin, so a legacy claim is
-                // never reported as younger than it is.
-                reservation.reserved_at = Some(journal_modified.unwrap_or(SystemTime::UNIX_EPOCH));
-            }
-            let reserved_at = reservation
-                .reserved_at
-                .expect("reservation time is initialized");
             node_cli::vault::parse_amount(&reservation.amount).map_err(anyhow::Error::from)?;
             if node.deploy_id(&reservation.signed)? != reservation.deploy_id {
                 return Err(anyhow::anyhow!("Corrupt claim journal").into());
@@ -463,12 +455,18 @@ impl ClaimStore {
                 .await?
             {
                 ClaimStatus::Pending => {
+                    // The Unix epoch is the oldest time the journal can
+                    // serialize if a legacy timestamp is missing or older.
+                    let epoch = SystemTime::UNIX_EPOCH;
+                    let reserved_at = *reservation
+                        .reserved_at
+                        .get_or_insert_with(|| journal_modified.unwrap_or(epoch).max(epoch));
                     let age = SystemTime::now()
                         .duration_since(reserved_at)
                         .unwrap_or(Duration::ZERO);
-                    self.metrics.record_pending_age(age);
-                    if age >= self.overdue_after {
-                        self.metrics.record_overdue_pending();
+                    let overdue = age >= self.overdue_after;
+                    self.metrics.record_pending(age, overdue);
+                    if overdue {
                         if let Some(alerts) = &self.alerts {
                             alerts.clone().pending_overdue(
                                 &reservation.deploy_id,
@@ -1503,6 +1501,38 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "deploy1");
         assert!(calls[0].1.as_secs() >= 7000);
+    }
+
+    #[tokio::test]
+    async fn legacy_refusal_with_pre_epoch_file_time_can_be_replayed() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let store = directory.store("network").await;
+        let path = store.directory.join("recipient.json");
+        let signed = node.prepare("recipient").await.unwrap();
+        let legacy = serde_json::json!({
+            "refused": {"amount": value.to_string(), "deploy_id": "deploy1", "signed": signed},
+            "refresh": null,
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(60))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        let reservation: Reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reservation.reserved_at, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
     }
 
     #[tokio::test]

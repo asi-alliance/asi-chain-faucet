@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const SERVICE_NAME: &str = "asi-faucet";
-const RECOVERY_GUIDE: &str =
-    "server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation";
+const RECOVERY_GUIDE: &str = concat!(
+    "https://github.com/asi-alliance/asi-chain-faucet/blob/dev/",
+    "server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation"
+);
 
 /// The only events that raise an alert. Throttling is keyed on this enum, so a
 /// storm of failures of the same kind collapses into a single message.
@@ -233,7 +235,7 @@ impl ReservationAlertSink for AlertService {
             AlertEvent::new(
                 AlertKind::PendingClaimOverdue,
                 format!(
-                    "Pending reservation exceeded the {}s overdue threshold and remains reserved",
+                    "Pending reservation reached the {}s overdue threshold and remains reserved",
                     threshold.as_secs()
                 ),
             )
@@ -244,7 +246,10 @@ impl ReservationAlertSink for AlertService {
                 "action",
                 "Inspect the claim journal and follow the manual recovery guide",
             )
-            .with_context("recovery_guide", RECOVERY_GUIDE),
+            .with_context(
+                "recovery_guide",
+                format!("[Manual recovery guide]({RECOVERY_GUIDE})"),
+            ),
         );
     }
 }
@@ -252,6 +257,7 @@ impl ReservationAlertSink for AlertService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{routing::post, Json, Router};
 
     fn service(throttle_window: Duration) -> AlertService {
         AlertService {
@@ -312,22 +318,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn overdue_alert_message_carries_the_recovery_guide_without_secrets() {
-        let service = service(Duration::from_secs(300));
-        let event = AlertEvent::new(
-            AlertKind::PendingClaimOverdue,
-            "Pending reservation exceeded the 90s overdue threshold and remains reserved",
-        )
-        .with_context("deploy_id", "deploy1")
-        .with_context("age_seconds", "120")
-        .with_context("overdue_threshold_seconds", "90")
-        .with_context("recovery_guide", RECOVERY_GUIDE);
-        let message = service.format_message(&event, 0);
+    #[tokio::test]
+    async fn overdue_alert_carries_a_clickable_recovery_guide() {
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/alerts",
+            post(move |Json(payload): Json<serde_json::Value>| async move {
+                sender.send(payload).unwrap();
+                axum::http::StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut service = service(Duration::from_secs(300));
+        service.webhook_url = Some(format!("http://127.0.0.1:{port}/alerts"));
+        Arc::new(service).pending_overdue(
+            "deploy1",
+            Duration::from_secs(120),
+            Duration::from_secs(90),
+        );
+        let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = payload["text"].as_str().unwrap();
         assert!(message.contains("Pending claim overdue"));
-        assert!(message.contains("deploy1"));
-        assert!(message.contains("120"));
-        assert!(message.contains(RECOVERY_GUIDE));
-        assert!(!message.contains("***"));
+        assert!(message.contains("- deploy_id: deploy1\n"));
+        assert!(message.contains("- age_seconds: 120\n"));
+        assert!(message.contains("- overdue_threshold_seconds: 90\n"));
+        assert!(message.contains("[Manual recovery guide](https://github.com/"));
+        assert!(message.contains(&format!("({RECOVERY_GUIDE})")));
+        server.abort();
     }
 }

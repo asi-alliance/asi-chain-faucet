@@ -1,9 +1,13 @@
 use crate::utils::{tokens_to_units, NodeSocket};
+use anyhow::Context;
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
+
+pub(crate) const DEFAULT_CLAIM_OVERDUE_SEC: NonZeroU64 = NonZeroU64::new(1_800).unwrap();
 
 /// Wrapper for values that must never reach logs. `Debug` prints `***`,
 /// so secrets stay masked in `debug!("Server config = {:?}", config)`.
@@ -37,7 +41,7 @@ pub struct AppConfig {
     pub expected_shard_id: Option<String>,
     /// Age at which a pending reservation raises an overdue alert. Elapsed
     /// time never releases the reservation.
-    pub claim_overdue_sec: u64,
+    pub claim_overdue_sec: NonZeroU64,
 
     pub node_sockets: Vec<NodeSocket>,
     /// `host:http_port` list, rendered once at startup for alert context.
@@ -106,7 +110,7 @@ impl AppConfig {
                 .into(),
             network_id: env::var("FAUCET_NETWORK_ID").unwrap_or_else(|_| "default".into()),
             expected_shard_id: Self::parse_env_non_empty("FAUCET_SHARD_ID"),
-            claim_overdue_sec: Self::parse_env_or("FAUCET_CLAIM_OVERDUE_SEC", 1800),
+            claim_overdue_sec: parse_claim_overdue_sec(env::var("FAUCET_CLAIM_OVERDUE_SEC"))?,
 
             node_sockets,
             node_hosts_display,
@@ -225,7 +229,6 @@ impl AppConfig {
             self.deploy_check_interval_sec > 0 && self.deploy_phlo_limit > 0,
             "Deploy check interval and phlo limit must be positive"
         );
-        validate_claim_overdue_sec(self.claim_overdue_sec)?;
         anyhow::ensure!(
             !self.alerts_enabled || self.mattermost_webhook_url.is_some(),
             "MATTERMOST_WEBHOOK_URL environment variable is required when ALERTS_ENABLED=true"
@@ -268,12 +271,15 @@ fn validate_faucet_amounts(
     Ok(())
 }
 
-fn validate_claim_overdue_sec(seconds: u64) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        seconds > 0,
-        "FAUCET_CLAIM_OVERDUE_SEC must be greater than 0"
-    );
-    Ok(())
+fn parse_claim_overdue_sec(value: Result<String, env::VarError>) -> anyhow::Result<NonZeroU64> {
+    match value {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .context("FAUCET_CLAIM_OVERDUE_SEC must be a positive integer in seconds"),
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_CLAIM_OVERDUE_SEC),
+        Err(error) => Err(error).context("Failed to read FAUCET_CLAIM_OVERDUE_SEC"),
+    }
 }
 
 pub fn is_eligible(balance: &str, ceiling: &num_bigint::BigUint) -> anyhow::Result<bool> {
@@ -318,10 +324,23 @@ mod amount_tests {
     }
 
     #[test]
-    fn overdue_threshold_must_be_positive() {
-        assert!(super::validate_claim_overdue_sec(1).is_ok());
-        assert!(super::validate_claim_overdue_sec(1800).is_ok());
-        assert!(super::validate_claim_overdue_sec(0).is_err());
+    fn overdue_threshold_defaults_only_when_unset() {
+        use super::parse_claim_overdue_sec;
+
+        assert_eq!(
+            parse_claim_overdue_sec(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .get(),
+            1800
+        );
+        assert_eq!(
+            parse_claim_overdue_sec(Ok(" 90 ".into())).unwrap().get(),
+            90
+        );
+        for value in ["0", "-1", "", "2m", "18446744073709551616"] {
+            let error = parse_claim_overdue_sec(Ok(value.into())).unwrap_err();
+            assert!(error.to_string().contains("FAUCET_CLAIM_OVERDUE_SEC"));
+        }
     }
 
     #[test]

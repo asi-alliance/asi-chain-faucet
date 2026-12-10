@@ -41,7 +41,7 @@ impl Application {
             ClaimStore::open(&config.claims_directory, &config.network_id)
                 .await?
                 .with_observability(
-                    Duration::from_secs(config.claim_overdue_sec),
+                    Duration::from_secs(config.claim_overdue_sec.get()),
                     Some(alerts.clone()),
                     metrics.clone(),
                 ),
@@ -68,14 +68,13 @@ impl Application {
         let addr = self.config.server_address();
         info!("Server starting on {}", addr);
 
-        spawn_log_reporter(self.metrics);
-
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .context("Failed to bind to address")?;
 
         info!("Listening on {}", addr);
 
+        spawn_log_reporter(self.metrics);
         axum::serve(listener, self.router)
             .await
             .context("Server error")?;

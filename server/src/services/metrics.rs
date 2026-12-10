@@ -2,10 +2,7 @@
 //! not expose a public metrics endpoint; snapshots are written to the
 //! structured service log when they change, so an existing log pipeline can
 //! collect them. All values reset when the process restarts.
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tracing::info;
 
@@ -14,12 +11,7 @@ pub const METRICS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 pub struct Metrics {
-    pending_age_seconds: AtomicU64,
-    pending_max_age_seconds: AtomicU64,
-    pending_observations: AtomicU64,
-    overdue_pending_observations: AtomicU64,
-    deploy_failures: AtomicU64,
-    deploy_submission_failures: AtomicU64,
+    snapshot: Mutex<MetricsSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,44 +32,42 @@ impl Metrics {
     }
 
     /// Record the age of a reservation whose deploy is still pending.
-    pub fn record_pending_age(&self, age: Duration) {
+    pub fn record_pending(&self, age: Duration, overdue: bool) {
         let seconds = age.as_secs();
-        self.pending_age_seconds.store(seconds, Ordering::Relaxed);
-        self.pending_max_age_seconds
-            .fetch_max(seconds, Ordering::Relaxed);
-        self.pending_observations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Record one pending observation at or beyond the overdue threshold.
-    pub fn record_overdue_pending(&self) {
-        self.overdue_pending_observations
-            .fetch_add(1, Ordering::Relaxed);
+        let mut snapshot = self.lock_snapshot();
+        snapshot.pending_claim_age_seconds = seconds;
+        snapshot.pending_claim_max_age_seconds =
+            snapshot.pending_claim_max_age_seconds.max(seconds);
+        snapshot.pending_claim_observations_total =
+            snapshot.pending_claim_observations_total.saturating_add(1);
+        if overdue {
+            snapshot.overdue_pending_claim_observations_total = snapshot
+                .overdue_pending_claim_observations_total
+                .saturating_add(1);
+        }
     }
 
     /// Record a deploy that ended in execution failure or expired.
     pub fn record_deploy_failure(&self) {
-        self.deploy_failures.fetch_add(1, Ordering::Relaxed);
+        let mut snapshot = self.lock_snapshot();
+        snapshot.deploy_failures_total = snapshot.deploy_failures_total.saturating_add(1);
     }
 
     /// Record a submission attempt that no validator confirmed.
     pub fn record_deploy_submission_failure(&self) {
-        self.deploy_submission_failures
-            .fetch_add(1, Ordering::Relaxed);
+        let mut snapshot = self.lock_snapshot();
+        snapshot.deploy_submission_failures_total =
+            snapshot.deploy_submission_failures_total.saturating_add(1);
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
-        MetricsSnapshot {
-            pending_claim_age_seconds: self.pending_age_seconds.load(Ordering::Relaxed),
-            pending_claim_max_age_seconds: self.pending_max_age_seconds.load(Ordering::Relaxed),
-            pending_claim_observations_total: self.pending_observations.load(Ordering::Relaxed),
-            overdue_pending_claim_observations_total: self
-                .overdue_pending_observations
-                .load(Ordering::Relaxed),
-            deploy_failures_total: self.deploy_failures.load(Ordering::Relaxed),
-            deploy_submission_failures_total: self
-                .deploy_submission_failures
-                .load(Ordering::Relaxed),
-        }
+        *self.lock_snapshot()
+    }
+
+    fn lock_snapshot(&self) -> MutexGuard<'_, MetricsSnapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -85,26 +75,23 @@ impl Metrics {
 /// stops with the process; no HTTP listener is created.
 pub fn spawn_log_reporter(metrics: Arc<Metrics>) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(METRICS_LOG_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut previous = metrics.snapshot();
+        let mut previous = MetricsSnapshot::default();
         loop {
-            interval.tick().await;
             let snapshot = metrics.snapshot();
-            if snapshot == previous {
-                continue;
+            if snapshot != previous {
+                info!(
+                    pending_claim_age_seconds = snapshot.pending_claim_age_seconds,
+                    pending_claim_max_age_seconds = snapshot.pending_claim_max_age_seconds,
+                    pending_claim_observations_total = snapshot.pending_claim_observations_total,
+                    overdue_pending_claim_observations_total =
+                        snapshot.overdue_pending_claim_observations_total,
+                    deploy_failures_total = snapshot.deploy_failures_total,
+                    deploy_submission_failures_total = snapshot.deploy_submission_failures_total,
+                    "FAUCET: claim metrics snapshot"
+                );
+                previous = snapshot;
             }
-            info!(
-                pending_claim_age_seconds = snapshot.pending_claim_age_seconds,
-                pending_claim_max_age_seconds = snapshot.pending_claim_max_age_seconds,
-                pending_claim_observations_total = snapshot.pending_claim_observations_total,
-                overdue_pending_claim_observations_total =
-                    snapshot.overdue_pending_claim_observations_total,
-                deploy_failures_total = snapshot.deploy_failures_total,
-                deploy_submission_failures_total = snapshot.deploy_submission_failures_total,
-                "FAUCET: claim metrics snapshot"
-            );
-            previous = snapshot;
+            tokio::time::sleep(METRICS_LOG_INTERVAL).await;
         }
     });
 }
@@ -112,25 +99,21 @@ pub fn spawn_log_reporter(metrics: Arc<Metrics>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
     #[test]
     fn pending_age_tracks_the_latest_and_highest_observations() {
         let metrics = Metrics::new();
         assert_eq!(metrics.snapshot(), MetricsSnapshot::default());
 
-        metrics.record_pending_age(Duration::from_secs(90));
-        metrics.record_pending_age(Duration::from_secs(15));
+        metrics.record_pending(Duration::from_secs(90), true);
+        metrics.record_pending(Duration::from_secs(15), false);
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.pending_claim_age_seconds, 15);
         assert_eq!(snapshot.pending_claim_max_age_seconds, 90);
         assert_eq!(snapshot.pending_claim_observations_total, 2);
-        assert_eq!(snapshot.overdue_pending_claim_observations_total, 0);
-
-        metrics.record_overdue_pending();
-        assert_eq!(
-            metrics.snapshot().overdue_pending_claim_observations_total,
-            1
-        );
+        assert_eq!(snapshot.overdue_pending_claim_observations_total, 1);
     }
 
     #[test]
@@ -154,7 +137,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..100 {
                         metrics.record_deploy_failure();
-                        metrics.record_pending_age(Duration::from_secs(1));
+                        metrics.record_pending(Duration::from_secs(1), true);
                     }
                 })
             })
@@ -165,6 +148,40 @@ mod tests {
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.deploy_failures_total, 400);
         assert_eq!(snapshot.pending_claim_observations_total, 400);
+        assert_eq!(snapshot.overdue_pending_claim_observations_total, 400);
         assert_eq!(snapshot.pending_claim_max_age_seconds, 1);
+    }
+
+    struct MetricEvents(mpsc::UnboundedSender<()>);
+
+    impl<S: tracing::Subscriber> Layer<S> for MetricEvents {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event
+                .metadata()
+                .fields()
+                .field("deploy_failures_total")
+                .is_some()
+            {
+                self.0.send(()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reporter_logs_metrics_recorded_before_its_first_poll() {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(MetricEvents(sender)),
+        );
+        let metrics = Arc::new(Metrics::new());
+        metrics.record_deploy_failure();
+        spawn_log_reporter(metrics);
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
     }
 }
