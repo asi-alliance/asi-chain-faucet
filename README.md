@@ -383,15 +383,19 @@ To run the same checks locally after installing the prerequisites:
 (cd web && ./tests/nginx-proxy-smoke.sh)  # requires Docker with Compose
 ```
 
-The **Faucet dependency audit** workflow runs the pinned `cargo-audit 0.23.0`
-against `server/Cargo.lock` on the same branches, weekly, and on manual runs.
-To reproduce it locally from `server`:
+The **Faucet dependency audit** workflow audits both lockfiles on the same
+branches, weekly, and on manual runs. It runs the pinned `cargo-audit 0.23.0`
+against `server/Cargo.lock` and `npm audit` against `web/package-lock.json`.
+Backend vulnerabilities, unsound advisories and yanked versions fail; frontend
+high and critical advisories fail. Informational findings are uploaded as
+workflow artifacts. To reproduce the checks locally:
 
 ```bash
-cargo audit --deny unsound --deny yanked
+(cd server && cargo audit --deny unsound --deny yanked)
+(cd web && npm audit --audit-level=high)
 ```
 
-See [server/DEVELOPMENT.md](server/DEVELOPMENT.md#dependency-audit) for the
+See [server/DEVELOPMENT.md](server/DEVELOPMENT.md#dependency-audits) for the
 audit policy and current retention decisions.
 
 The frontend dependency lockfile is committed and used by CI and Docker builds.
