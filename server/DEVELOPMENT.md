@@ -11,7 +11,7 @@ Complete development guide for ASI Chain Faucet backend server.
 3. [Running the Server](#running-the-server)
 4. [Code Structure](#code-structure)
 5. [Building](#building)
-6. [Dependency Audit](#dependency-audit)
+6. [Dependency Audits](#dependency-audits)
 7. [Troubleshooting](#troubleshooting)
 
 ---
@@ -344,41 +344,53 @@ docker build -t asi-faucet-server:latest .
 
 ---
 
-## Dependency Audit
+## Dependency Audits
+
+The workflow [.github/workflows/audit.yml](../.github/workflows/audit.yml) runs
+two jobs on pull requests and pushes to `dev` and `main`, weekly on a schedule,
+and on manual dispatch.
 
 The backend audit checks the committed [Cargo.lock](Cargo.lock) against the
-[RustSec Advisory Database](https://rustsec.org/). CI runs it on pull requests
-and pushes to `dev` and `main`, weekly on a schedule, and on manual dispatch.
-The workflow is [.github/workflows/audit.yml](../.github/workflows/audit.yml).
+[RustSec Advisory Database](https://rustsec.org/).
+
+The frontend audit checks [web/package-lock.json](../web/package-lock.json) with
+`npm audit`. High and critical advisories fail. Moderate, low and informational
+findings are non-blocking and uploaded as the `frontend-dependency-audit`
+artifact. The job reads the committed lockfile and does not install
+`node_modules` or run the frontend build.
 
 ### Audit policy
 
-- **Vulnerabilities** always fail the audit. Do not add `--ignore` entries for
-  vulnerabilities.
-- **Unsound** advisories and **yanked** versions fail the audit through
+- **Vulnerabilities** always fail the backend audit. Do not add `--ignore`
+  entries for vulnerabilities.
+- **Unsound** advisories and **yanked** versions fail the backend audit through
   `--deny unsound --deny yanked`.
 - **Unmaintained**, **notice** and other informational advisory kinds are
   non-blocking. They are printed in CI and the JSON report is uploaded as the
   `backend-dependency-audit` artifact. Every such finding must be listed below
   with a retention rationale and an owner follow-up before the change that
   introduces it is merged.
-- The audit scans the full committed lockfile, including build dependencies,
-  without filtering by target or features. This is intentionally conservative.
+- The backend audit scans the full committed lockfile, including build
+  dependencies, without filtering by target or features. This is intentionally
+  conservative.
 - The RustSec database is fetched at run time, so new advisories are reported
   without waiting for a dependency update. `cargo-audit` itself is pinned to
   `0.23.0` in CI.
+- The frontend audit fails on high and critical npm advisories. Lower-severity
+  findings are recorded in the artifact and reviewed on the weekly run.
 
-The audit does not run compiled-binary scanning (`cargo audit bin`),
-license/source policy (`cargo-deny`), npm dependency checks under `web/`, or
-source code review. It covers Rust dependency advisories only.
+The workflow does not run compiled-binary scanning (`cargo audit bin`),
+license/source policy (`cargo-deny`) or source code review. The backend job
+covers Rust dependency advisories only; the frontend job covers npm dependency
+advisories only.
 
-Run the same checks locally from `server`:
+Run the same checks locally from the repository root:
 
 ```bash
-cargo install cargo-audit --version 0.23.0 --locked
-cargo audit --deny unsound --deny yanked
-# Optional machine-readable record:
-cargo audit --format json > backend-audit.json
+(cd server && cargo install cargo-audit --version 0.23.0 --locked)
+(cd server && cargo audit --deny unsound --deny yanked)
+(cd server && cargo audit --format json > backend-audit.json)  # optional record
+(cd web && npm audit --audit-level=high)
 ```
 
 ### Reviewed baseline
