@@ -10,7 +10,8 @@ Complete API documentation for ASI Chain Faucet backend server.
 http://localhost:40470
 ```
 
-For production deployments, replace with your actual server URL.
+The examples use port 40470 from `server/.env.example`. The backend listens
+on port 8000 when `SERVER_PORT` is unset.
 
 ---
 
@@ -18,13 +19,15 @@ For production deployments, replace with your actual server URL.
 
 ### Success Response
 
-All successful responses return JSON with appropriate status code and data.
+Successful GET and POST requests return HTTP 200 with JSON. CORS preflight
+responses return HTTP 200 with an empty body.
 
 ### Error Response
 
-Application-level validation and node errors use this format. Framework
-rejections, including malformed request bodies and route timeouts, can use a
-different response body.
+Application errors use the JSON format below. `details` is a string or `null`.
+`timestamp` is formatted as an RFC 3339 UTC timestamp. Transfer submission
+errors include `deploy_id` and may include a queue `cause`. The other
+application errors omit both fields.
 
 ```json
 {
@@ -34,13 +37,36 @@ different response body.
 }
 ```
 
+Framework responses can use a different body. The API limits request bodies
+to 1 MiB. For `POST /transfer`, malformed JSON returns 400, an unsupported
+or missing JSON content type returns 415, and JSON with missing or
+wrongly typed fields returns 422.
+
 ---
 
 ## Endpoints
 
+### GET /config
+
+Returns the active denomination and claim limits. This response uses the
+defaults of 10,000 ASI per claim and a 20,000 ASI ceiling at 18 decimals.
+
+```json
+{
+  "eligibility_policy": "strict_pre_claim_threshold",
+  "native_token_decimals": 18,
+  "faucet_amount": "10000000000000000000000",
+  "eligibility_ceiling": "20000000000000000000000"
+}
+```
+
+`faucet_amount` and `eligibility_ceiling` are decimal strings in atomic units.
+The recipient's pre-claim balance must be strictly below the ceiling.
+
 ### POST /transfer
 
-Transfers test ASI tokens to a specified address after validating the recipient's balance.
+Submits a test ASI transfer for the recipient after checking claim eligibility
+or retries the recipient's saved deploy.
 
 **Request:**
 
@@ -49,7 +75,7 @@ POST /transfer HTTP/1.1
 Content-Type: application/json
 
 {
-  "to_address": "11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R"
+  "to_address": "1111222222222222222222222222222222222222"
 }
 ```
 
@@ -75,16 +101,16 @@ Content-Type: application/json
 
 **Error Responses:**
 
-Every error body has the shape below. `error` carries a machine code from the
-table in "Submission errors"; other failures use a human-readable message.
-`details` may be `null`, and `deploy_id` is omitted when it does not apply.
+Claim and submission failures put a machine-readable code in `error` and a
+human-readable explanation in `details`. An invalid address uses
+`Validation Error` in `error`.
 
 ```json
 {
   "error": "deploy_pool_busy",
   "details": "deploy_pool_busy: the deploy pool would exceed its configured limit. Retry later or submit to another validator.",
   "timestamp": "2025-10-29T12:34:56.789Z",
-  "deploy_id": "3045022100..."
+  "deploy_id": "d1f2e3b4a5c6789012345678901234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12"
 }
 ```
 
@@ -100,8 +126,17 @@ Invalid address format (400 Bad Request):
 Balance at or above the eligibility ceiling (400 Bad Request):
 ```json
 {
-  "error": "Address balance must be strictly below the pre-claim eligibility threshold.",
+  "error": "claim_ineligible",
   "details": "Address balance must be strictly below the pre-claim eligibility threshold.",
+  "timestamp": "2025-10-29T12:34:56.789Z"
+}
+```
+
+Another request holds the recipient's claim lock (409 Conflict):
+```json
+{
+  "error": "claim_busy",
+  "details": "A claim for this address is being processed. Retry shortly.",
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
@@ -110,7 +145,7 @@ Claim capacity exhausted or claim reconciliation, preparation or journal storage
 unavailable (503 Service Unavailable):
 ```json
 {
-  "error": "Claim unavailable. Any existing reservation is retained; retry later.",
+  "error": "claim_unavailable",
   "details": "Claim unavailable. Any existing reservation is retained; retry later.",
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
@@ -118,16 +153,20 @@ unavailable (503 Service Unavailable):
 
 Each Faucet process has 16 claim-processing slots. `POST /transfer` reserves a
 slot before attempting the recipient journal lock and holds it until that lock
-closes. If all slots are occupied, the request returns HTTP 503 even if a claim
-for the same recipient is already in progress. With a slot available, a busy
-recipient lock returns HTTP 409.
+closes. If all slots are occupied, the request returns HTTP 503 with
+`claim_unavailable` even if a claim for the same recipient is already in progress.
+With a slot available, a busy recipient lock returns HTTP 409 with
+`claim_busy`.
 
-Submission errors carry the original `deploy_id` and keep its reservation.
-The API returns queue retry hints in seconds in the `Retry-After` header and
-exposes this header to cross-origin browser clients.
+Submission errors carry the affected `deploy_id` and keep its reservation.
+When a retry hint is available, the API returns it in seconds in the
+`Retry-After` header, including for cross-origin browser clients.
 
 | HTTP | Error code | Meaning |
 |---|---|---|
+| 400 | `claim_ineligible` | Balance is at or above the pre-claim eligibility ceiling |
+| 409 | `claim_busy` | Another request holds the recipient's claim lock |
+| 503 | `claim_unavailable` | Claim capacity, balance, reconciliation, preparation or journal storage is unavailable |
 | 503 | `deploy_pool_busy`, `deploy_admission_busy`, `invalid_deploy_window` | Temporary admission refusal |
 | 503 | `deploy_queue_full` (queue full), `node_unavailable`, `deploy_queue_stopped` | Queue capacity or availability refusal |
 | 503 | `deploy_queue_full` (deployer share full) | Queue holds too many of the faucet's deploys |
@@ -169,8 +208,8 @@ the original `deploy_id` and shows the transfer error.
    - Must decode as base58
 
 2. **Balance Check:**
-   - Recipient balance must be strictly below `FAUCET_MAX_BALANCE`, configured in whole tokens (default: 20,000 ASI)
-   - Balance checked before transfer is initiated
+   - Recipient balance must be strictly below `FAUCET_MAX_BALANCE`, configured as an ASI decimal string (default 20,000 ASI)
+   - The check applies when preparing a new signed claim
 
 3. **Amount:**
    - Transfer amount is configured via `FAUCET_AMOUNT` environment variable
@@ -178,47 +217,44 @@ the original `deploy_id` and shows the transfer error.
 
 **Processing Flow:**
 
-1. Validate the address, reserve a claim-processing slot and acquire the network/recipient journal lock; with a slot available, an active claim returns 409.
-2. Reconcile an existing reservation with the saved signed deploy. The faucet sends the original signed bytes to the observer's `POST /api/deploy-finalization-status`. A `Pending` answer, observer lag, missing history, unlimited contestability or an unresolved expiry basis keeps the reservation and may resubmit the same signed bytes with the same deploy ID. Before resubmitting a `Pending` deploy, sync the journal file and its parent directory, then send the saved bytes. A sync failure returns 503 before submission and retains the reservation. Missing status or reconciliation errors also return 503 and retain the reservation. For a finalized claim, read an updated finalized balance and return 400 if it meets or exceeds the ceiling. Only a terminal `Expired` with complete finalized-basis evidence that passes the validity-window check, or a recorded register expiry, permits a fresh claim.
-3. Read the recipient balance and require it to be strictly below the eligibility ceiling before preparing a new claim.
-4. Select a random validator node with an availability check:
-   - Nodes are shuffled randomly
-   - Each node is checked for availability via HTTP `/api/status` endpoint with a 5 second timeout
-   - First available node is selected
-   - Request fails if no nodes are reachable
-5. Verify the validator's native precision, select its minimum phlo price, and prepare and sign the transfer through the Rust-client library.
-6. Persist the signed deploy, its ID and amount before submitting via gRPC.
-7. Return the deploy ID. A submission error still returns the persisted ID because the node may have accepted the deploy; polling is required to determine its outcome.
+1. Validate the address, reserve a claim-processing slot and acquire the network/recipient journal lock.
+2. Resolve a saved claim according to [claim reconciliation](#claim-reconciliation).
+3. Before signing a new claim, require the recipient balance to be below the ceiling. If the saved claim finalized, use a finalized balance at or beyond its inclusion.
+4. Shuffle the configured validators and select the first whose HTTP `/api/status` reports `isReady: true`. Each readiness check has a five-second timeout.
+5. Verify the selected validator's native precision, use its minimum phlo price, and prepare and sign the transfer.
+6. Persist the signed deploy, its ID and amount before submitting via gRPC. Prefer the original validator and try compatible validators if needed.
+7. Return the deploy ID when a validator confirms submission. Use `GET /deploy/{deploy_id}` to check finalization.
 
-**Note on Transfer Timeout:** Transfers return after submission without waiting for finalization. Node connections and individual requests have bounded timeouts (10 and 30 seconds respectively); observer capacity retries use `EXPLORATORY_RETRY_BUDGET_SEC`. There is no outer seven-second deadline cancelling an in-flight submission. `DEPLOY_MAX_WAIT_SEC` and `DEPLOY_CHECK_INTERVAL_SEC` apply to deploy status queries.
-
-**Response Time:**
-- Typical: 1-3 seconds
-- Bound: balance query, validator availability checks, tip preparation, and submission each use their own node-client timeouts.
+The node client defaults to a ten-second connection timeout and a
+30-second request timeout.
+The observer's exploratory balance query uses `EXPLORATORY_RETRY_BUDGET_SEC`
+for capacity retries. The seven-second route timeout applies to deploy-status
+polling.
 
 **Status Codes:**
-- `200 OK` - A signed claim is reserved; this does not prove successful submission or transfer
-- `400 Bad Request` - Invalid address or balance at or above the eligibility ceiling
-- `409 Conflict` - A concurrent request holds this recipient's claim lock
-- `503 Service Unavailable` - Claim capacity, balance, reconciliation, preparation or journal storage is unavailable
+- `200 OK` - A validator confirmed submission. The deploy can still fail before or during execution.
+- `400 Bad Request` - Invalid address (`Validation Error`) or balance at or above the eligibility ceiling (`claim_ineligible`)
+- `409 Conflict` - Another request holds this recipient's claim lock (`claim_busy`)
+- `502 Bad Gateway` - Permanent submission refusal or unknown submission outcome
+- `503 Service Unavailable` - Claim processing unavailable, temporary submission refusal, or verification failed before submission with no possible earlier acceptance
 
 ---
 
-### GET /balance/:address
+### GET /balance/{address}
 
-Retrieves the current balance of a ASI address from the read-only observer node.
+Retrieves the balance of an ASI address from the read-only observer node.
 
 **Request:**
 
 ```http
-GET /balance/11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R HTTP/1.1
+GET /balance/1111222222222222222222222222222222222222 HTTP/1.1
 ```
 
 **Path Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| address | string | Yes | Valid ASI address to query |
+| address | string | Yes | Base58 vault address starting with `1111` and at least 40 characters long |
 
 **Success Response (200 OK):**
 
@@ -249,22 +285,18 @@ Query failed (400 Bad Request):
 ```json
 {
   "error": "FAUCET: Balance retrieval failed",
-  "details": "Failed to query balance from blockchain",
+  "details": "Observer returned another address",
   "timestamp": "2025-10-29T12:34:56.789Z"
 }
 ```
 
-**Implementation Details:**
-- Queries the system vault through the node_cli exploratory API
-- Connects to read-only observer node via gRPC (port 40452)
-- Returns raw balance string without conversion
-- Balance is returned in the smallest unit 
-- Backend uses `FAUCET_TOKEN_DECIMALS` for balance calculations
-- Frontend reads precision and the atomic eligibility ceiling from `GET /config`
-
-**Response Time:**
-- Typical: 100-200ms
-- Bound: `EXPLORATORY_RETRY_BUDGET_SEC` plus connection and individual query timeouts.
+The faucet queries the system vault using the observer's gRPC exploratory API
+(default port 40452). A transport error or gRPC `Unavailable`,
+`DeadlineExceeded`, or `Unimplemented` triggers a read of the latest finalized
+balance through the observer's HTTP `GET /api/balance/{address}` (default
+port 40453). The backend verifies the returned address and finalized block
+metadata. The frontend reads the precision and eligibility ceiling from
+`GET /config`.
 
 **Status Codes:**
 - `200 OK` - Balance retrieved successfully
@@ -272,7 +304,7 @@ Query failed (400 Bad Request):
 
 ---
 
-### GET /deploy/:deploy_id
+### GET /deploy/{deploy_id}
 
 Retrieves the status and information about a deploy transaction.
 
@@ -308,7 +340,7 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 ```json
 {
   "status": "DeployError",
-  "msg": "Insufficient funds"
+  "msg": "Deploy expired"
 }
 ```
 
@@ -318,28 +350,21 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 | Field | Type | Required | Description |
 |-------|------|----------|-----------|
 | status | string | Yes | Deploy status (see below) |
-| msg | string | No | Human-readable status message |
+| msg | string | No | Human-readable message for `DeployError` or `Unknown` |
 
 **Deploy Status Values:**
 
 | Status | Description |
 |--------|-------------|
-| Deploying | Observer reports `Pending`, including deploys it has not yet seen |
+| Deploying | Observer reports `Pending` and the faucet found no queue rejection or execution error |
 | Finalized | Observer reports canonical finalization and no execution or vault-transfer error was found in available detail |
 | DeployError | Execution failure, expiry, vault transfer rejection or deploy queue rejection |
 | Unknown | Observer returned an unrecognized finalization state |
 
-Claim retries use the saved signed deploy and the observer's reconciliation
-endpoint, not this signature-only lookup. A basis-less `Expired` is the
-observer's write-once terminal register verdict and releases the reservation.
-A reconciled `Expired` for a deploy the observer has never seen must name a
-complete basis (`basis_block_hash` and `basis_block_height`) that the faucet
-verifies against `/api/status`; see
-[CONFIGURATION.md](CONFIGURATION.md#durable-claim-reservations-issue-44).
-A network or shard mismatch between the observer and the saved claim returns
-HTTP 503 and keeps the reservation. An observer that does not serve the
-reconciliation endpoint falls back to this lookup, so a deploy it has never
-observed remains `Deploying`.
+When the observer reports `Pending` without an inclusion block, the faucet
+also checks configured validators for queue-local rejections. A rejection can
+appear as `DeployError` here. Reservations are handled on the next transfer
+request as described in [claim reconciliation](#claim-reconciliation).
 
 **Error Responses:**
 
@@ -363,16 +388,10 @@ Query failed (500 Internal Server Error):
 
 **Implementation Details:**
 - Queries `/api/deploy-finalization-status/{id}` and enriches the result with `/api/deploy/{id}` detail when available
-- Connects to read-only observer node via HTTP (port 40453)
-- Retries based on `DEPLOY_MAX_WAIT_SEC` and `DEPLOY_CHECK_INTERVAL_SEC`
-- Attempts per request: `max(1, DEPLOY_MAX_WAIT_SEC / DEPLOY_CHECK_INTERVAL_SEC)` using integer division
-- Check interval: 2 seconds (configurable)
-- HTTP 404 from the finalization endpoint is a query error, not `Pending`; the faucet returns HTTP 500 and logs the observer error
-- Polling does not clear journal reservations. On the next `/transfer`, the faucet sends the saved signed deploy to `POST /api/deploy-finalization-status`; it verifies an expiry basis against `/api/status` and keeps the reservation for `Pending` or incomplete evidence
-
-**Response Time:**
-- Typical: 200-500ms
-- Maximum: 7 seconds (enforced by timeout middleware)
+- Connects to the read-only observer via HTTP (default port 40453)
+- Returns immediately on a terminal status. Otherwise, polls at `DEPLOY_CHECK_INTERVAL_SEC` intervals (default 2 seconds) for up to `max(1, DEPLOY_MAX_WAIT_SEC / DEPLOY_CHECK_INTERVAL_SEC)` attempts using integer division (`DEPLOY_MAX_WAIT_SEC` defaults to 6 seconds)
+- Returns HTTP 500 if the observer's finalization endpoint returns HTTP 404
+- Returns HTTP 408 if the seven-second route timeout expires
 
 **Status Codes:**
 - `200 OK` - Deploy status retrieved successfully (even if status is error)
@@ -399,13 +418,16 @@ The API accepts requests from any origin with the following configuration:
 
 **Max Age:** 3600 seconds
 
+**Exposed Response Headers:** `Retry-After`
+
 For production deployments, it's recommended to restrict allowed origins to your frontend domain.
 
 ---
 
 ## Rate Limiting
 
-Currently, no rate limiting is implemented at the API layer. Rate limiting should be configured at the infrastructure level for production deployments:
+The backend limits concurrent transfer processing to 16 claims per process.
+Production deployments can apply request-rate limits at the infrastructure level.
 
 - Reverse proxy (nginx, Caddy)
 - API gateway
@@ -422,16 +444,18 @@ Recommended limits:
 
 ### Complete Transfer Flow
 
+Use your recipient's vault address in the balance and transfer requests.
+
 **1. Check current balance:**
 ```bash
-curl http://localhost:40470/balance/11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R
+curl http://localhost:40470/balance/1111222222222222222222222222222222222222
 ```
 
 **2. Request tokens:**
 ```bash
 curl -X POST http://localhost:40470/transfer \
   -H "Content-Type: application/json" \
-  -d '{"to_address":"11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R"}'
+  -d '{"to_address":"1111222222222222222222222222222222222222"}'
 ```
 
 **3. Check deploy status:**
@@ -445,57 +469,47 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 
 | HTTP Status | Error Type | Description |
 |-------------|------------|-------------|
-| 400 | Validation Error | Invalid input format or business rule violation |
+| 400 | `Validation Error` / `claim_ineligible` / `FAUCET: Balance retrieval failed` | Invalid input, balance at or above the eligibility ceiling, or balance query failure. Malformed JSON can also return 400. |
 | 408 | Request Timeout | Deploy status query exceeded its 7 second route timeout |
-| 409 | Conflict | Another request holds the recipient's claim lock |
-| 413 | Payload Too Large | Request body exceeds 1MB limit |
-| 500 | Internal Server Error | Server-side error during processing |
-| 503 | Service Unavailable | Claim capacity, reconciliation, preparation or journal storage is unavailable |
+| 409 | `claim_busy` | Another request holds the recipient's claim lock |
+| 413 | Payload Too Large | Request body exceeds the 1 MiB limit |
+| 415 | Unsupported Media Type | Missing or unsupported JSON content type on `POST /transfer` |
+| 422 | Unprocessable Entity | Transfer JSON does not match the request schema |
+| 500 | `Internal Server Error` | Deploy status query failed |
+| 502 | See [POST /transfer](#post-transfer) | Permanent submission refusal or unknown submission outcome |
+| 503 | See [POST /transfer](#post-transfer) | Claim or submission temporarily unavailable |
 
 ---
 
 For configuration details, see [CONFIGURATION.md](CONFIGURATION.md).  
 For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
-## Monetary configuration
 
-`GET /config` returns public denomination and eligibility settings:
+## Claim reconciliation
 
-```json
-{"eligibility_policy":"strict_pre_claim_threshold","native_token_decimals":18,"faucet_amount":"10000000000000000000000","eligibility_ceiling":"20000000000000000000000"}
-```
+The journal keeps one reservation per network and recipient across restarts.
+On the next transfer request, the faucet reconstructs the signed deploy
+request from the journal and makes an observer `POST /api/deploy-finalization-status`
+call. If that endpoint returns 404 or 405, it falls back to the observer's
+signature-only `GET /api/deploy-finalization-status/{id}`.
 
-This example uses the defaults: 10,000 ASI per claim and a 20,000 ASI ceiling
-at 18 decimals. Amounts are atomic-unit strings. Eligibility is strictly below
-the pre-claim ceiling. The response contains no signing or service credentials.
+- `Finalized` requires an updated finalized balance at or beyond the deploy's
+  inclusion before a new claim can proceed.
+- A canonical `Failed` or `Expired` allows a fresh eligibility check. An
+  `Expired` without either basis field is the observer's terminal register
+  verdict. For an `Expired` with basis evidence, `basis_block_hash` must be a
+  valid block hash and `basis_block_height` must be past the expiry bound and
+  at or below the observer's finalized tip. The faucet reads the finalized tip
+  and expiry parameters from the observer's `/api/status`.
+- `Pending` and incomplete expiry evidence keep the saved claim. A
+  queue-local rejection is treated as pending for reconciliation and can
+  alert the operator. Normally a retry resubmits the saved signed deploy
+  after syncing the journal file and its parent directory. Recorded
+  submission refusals can also permit a fresh deploy, subject to the
+  eligibility check and any required queue wait described above.
 
-
-### Claim reconciliation
-
-`GET /config` also returns `"eligibility_policy":"strict_pre_claim_threshold"`.
-The balance before claiming must be strictly below the atomic ceiling; the
-resulting balance may exceed it. Only one deploy per network/recipient may be
-pending. The journal retains the submission outcome across restart. Each
-`POST /transfer` response for a submission includes the affected deploy ID.
-
-With a processing slot available, a busy recipient lock returns 409 (retry
-shortly). Reconciliation or journal failures return 503 and preserve existing
-reservations. Node-reported canonical terminal states are reconciled before
-admitting another distribution. Finalized claims require an updated finalized
-balance. For a deploy the observer has never observed, the faucet POSTs the
-persisted signed deploy to `/api/deploy-finalization-status`. An `Expired`
-answer releases the reservation only with a complete basis block hash and height
-whose height is at or below the observer's finalized tip and past the deploy's
-validity window; a missing basis, observer lag, delayed inclusion, unlimited
-contestability or unavailable chain parameters keep it pending. Before
-resubmitting a pending reservation, the faucet syncs the journal file and its
-parent directory; a sync failure returns 503 and preserves the reservation.
-When the observer reports `Pending` without an inclusion block, the faucet
-checks configured validator HTTP endpoints for queue-local rejections. A
-queue-local rejection
-leaves the reservation in place and raises an operator alert; it clears only if
-another validator finalizes the deploy or the reservation is removed with the
-manual procedure. See CONFIGURATION.md for required persistent storage and
-network namespace settings.
+Reconciliation or journal errors return HTTP 503 with `claim_unavailable`.
+See [the claim storage and expiry rules](CONFIGURATION.md#durable-claim-reservations-issue-44)
+for the observer checks and storage settings.
 
 The backend does not poll reservations in the background or release them on a
 timer. Closing the browser or ending a polling session does not cancel the
