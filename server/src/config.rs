@@ -69,9 +69,16 @@ pub struct AppConfig {
     pub alert_environment: String,
 }
 
+/// Loads `.env` from the working directory or a parent when present.
+/// Existing process environment variables keep precedence, and a missing
+/// `.env` is expected when configuration is injected directly.
+fn load_optional_dotenv() {
+    let _ = dotenvy::dotenv();
+}
+
 impl AppConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        dotenv::dotenv().ok();
+        load_optional_dotenv();
 
         let node_sockets = Self::load_node_sockets().unwrap_or_default();
         let node_hosts_display = Self::render_node_hosts(&node_sockets);
@@ -353,5 +360,67 @@ mod amount_tests {
         for invalid in ["", "-1", "1.0", "1e18", "01", "unavailable"] {
             assert!(is_eligible(invalid, &wide).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    // These tests mutate process environment variables, so they must not run
+    // concurrently with each other.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // dotenvy::dotenv() uses the same loader as from_path, so these tests
+    // exercise the startup precedence and missing-file behavior.
+    fn dotenv_file(name: &str, contents: &str) -> PathBuf {
+        let directory =
+            env::temp_dir().join(format!("asi-faucet-dotenv-{name}-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("create dotenv test directory");
+        let path = directory.join(".env");
+        fs::write(&path, contents).expect("write dotenv test file");
+        path
+    }
+
+    #[test]
+    fn process_environment_takes_precedence_over_dotenv() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_DOTENV_PRECEDENCE";
+        let path = dotenv_file("precedence", &format!("{key}=from-file\n"));
+
+        env::set_var(key, "from-process");
+        dotenvy::from_path(&path).expect("load dotenv file");
+        assert_eq!(env::var(key).as_deref(), Ok("from-process"));
+
+        env::remove_var(key);
+        fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+    }
+
+    #[test]
+    fn dotenv_supplies_values_when_environment_is_unset() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_DOTENV_FILE_VALUE";
+        let path = dotenv_file("value", &format!("{key}=from-file\n"));
+
+        env::remove_var(key);
+        dotenvy::from_path(&path).expect("load dotenv file");
+        assert_eq!(env::var(key).as_deref(), Ok("from-file"));
+
+        env::remove_var(key);
+        fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+    }
+
+    #[test]
+    fn missing_dotenv_file_is_optional() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let path = env::temp_dir().join("asi-faucet-dotenv-does-not-exist");
+        let _ = fs::remove_file(&path);
+
+        assert!(dotenvy::from_path(&path).is_err());
+        // Startup ignores the missing file instead of aborting.
+        super::load_optional_dotenv();
     }
 }

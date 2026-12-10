@@ -49,19 +49,22 @@ pub async fn transfer_handler(
 
 impl IntoResponse for ClaimError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let (status, code, details) = match self {
             ClaimError::Busy => (
                 StatusCode::CONFLICT,
+                "claim_busy",
                 "A claim for this address is being processed. Retry shortly.",
             ),
             ClaimError::Ineligible => (
                 StatusCode::BAD_REQUEST,
+                "claim_ineligible",
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
             ),
             ClaimError::Unavailable(error) => {
                 tracing::error!(%error, "Claim could not be reconciled or persisted");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    "claim_unavailable",
                     "Claim unavailable. Any existing reservation is retained; retry later.",
                 )
             }
@@ -93,7 +96,7 @@ impl IntoResponse for ClaimError {
         };
         (
             status,
-            Json(ErrorResponse::new(message.into(), Some(message.into()))),
+            Json(ErrorResponse::new(code.into(), Some(details.into()))),
         )
             .into_response()
     }
@@ -189,6 +192,44 @@ mod tests {
             .await
             .unwrap();
         (status, headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn claim_failures_use_short_codes_and_safe_details() {
+        for (error, expected_status, expected_code, expected_details) in [
+            (
+                ClaimError::Busy,
+                StatusCode::CONFLICT,
+                "claim_busy",
+                "A claim for this address is being processed. Retry shortly.",
+            ),
+            (
+                ClaimError::Ineligible,
+                StatusCode::BAD_REQUEST,
+                "claim_ineligible",
+                "Address balance must be strictly below the pre-claim eligibility threshold.",
+            ),
+            (
+                ClaimError::Unavailable(anyhow::anyhow!(
+                    "journal fsync failed for /srv/faucet/claims"
+                )),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "claim_unavailable",
+                "Claim unavailable. Any existing reservation is retained; retry later.",
+            ),
+        ] {
+            let (status, headers, body) = render(error).await;
+            assert_eq!(status, expected_status);
+            assert_eq!(body["error"], expected_code);
+            assert_eq!(body["details"], expected_details);
+            assert_ne!(body["error"], body["details"]);
+            assert!(!body["details"]
+                .as_str()
+                .unwrap()
+                .contains("journal fsync failed"));
+            assert!(body.get("deploy_id").is_none());
+            assert!(headers.get(header::RETRY_AFTER).is_none());
+        }
     }
 
     #[tokio::test]
