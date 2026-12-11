@@ -554,8 +554,7 @@ incremental = true
 **Solutions:**
 1. Build with `--release` flag
 2. Reduce `DEPLOY_MAX_WAIT_SEC` to decrease concurrent operations
-3. Implement connection pooling for nodes
-4. Monitor with:
+3. Monitor with:
 ```bash
 cargo build --release
 /usr/bin/time -v target/release/asi-faucet

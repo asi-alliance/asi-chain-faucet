@@ -159,6 +159,8 @@ OBSERVER_HOST=observer.example.com
 
 **Format:** String (hostname or IP)
 
+**Validation:** The value must be a bare hostname or IP address without a scheme, path or port. The service refuses to start when `OBSERVER_HOST` and `OBSERVER_HTTP_PORT` do not form a valid node endpoint; put the port in `OBSERVER_HTTP_PORT`.
+
 **Default:** localhost
 
 **Purpose:**
@@ -740,6 +742,10 @@ docker run --env-file .env asi-faucet-server
 - Verify JSON array format
 - Check for missing quotes around strings
 - Ensure proper comma separation
+
+**Server fails to start with an invalid observer endpoint**
+- Keep `OBSERVER_HOST` to a bare hostname or IP address
+- Put the port in `OBSERVER_HTTP_PORT`; do not include a scheme or path in `OBSERVER_HOST`
 
 **Server fails to start with "Address already in use"**
 - Another process is using `SERVER_PORT`
