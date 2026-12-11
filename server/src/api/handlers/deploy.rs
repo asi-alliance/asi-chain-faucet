@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
-use tracing::{error, info};
+use tracing::{debug, error};
 
 fn to_status_response(info: &DeployInfo) -> DeployStatusResponse {
     if let Some(err) = &info.system_deploy_error {
@@ -66,7 +66,7 @@ pub async fn deploy_info_handler(
 
     match state.node.get_deploy_info(deploy_id.clone()).await {
         Ok(deploy_info) => {
-            info!(
+            debug!(
                 "FAUCET: Deploy info retrieved successfully for ID: {}",
                 deploy_id
             );

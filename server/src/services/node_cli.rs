@@ -8,6 +8,7 @@ use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
 use node_cli::vault::build_transfer_rholang;
 use node_cli::{DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi, NodeHttp, SigningKey};
 use prost::Message as _;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
@@ -20,10 +21,14 @@ pub struct NodeCliService {
     /// Read-only gRPC client for balance queries; shares one channel.
     observer_grpc: F1r3flyApi,
     /// One gRPC client per distinct validator endpoint; clones share channels.
-    validator_apis: std::collections::HashMap<String, F1r3flyApi>,
+    validator_apis: HashMap<String, F1r3flyApi>,
     queues: Vec<NodeHttp>,
     status_client: reqwest::Client,
     readiness_client: reqwest::Client,
+    /// Terminal deploy verdicts, answerable without another upstream lookup.
+    deploy_cache: std::sync::Mutex<DeployStatusCache>,
+    /// One shared lookup per deploy ID while it is in flight.
+    deploy_flights: std::sync::Mutex<HashMap<String, DeployFlight>>,
     alerts: Arc<AlertService>,
     metrics: Arc<Metrics>,
 }
@@ -303,10 +308,36 @@ fn transfer_deploy_options(configured_limit: i64, status: NodeStatus) -> Result<
 /// Deploy status enriched with the node's `/api/deploy/{id}` detail so callers
 /// can surface a `systemDeployError` (e.g. insufficient funds) that the
 /// finalization endpoint alone does not report.
+#[derive(Clone)]
 pub struct DeployInfo {
     pub finalization: DeployFinalizationStatus,
     pub system_deploy_error: Option<String>,
     pub errored: bool,
+}
+
+/// Terminal deploy statuses never change, so a bounded cache answers repeat
+/// polls without another upstream lookup.
+const DEPLOY_STATUS_CACHE_CAPACITY: usize = 1024;
+/// In-flight lookups are shared per deploy ID. The cap bounds entries left
+/// behind by cancelled requests.
+const DEPLOY_FLIGHTS_CAPACITY: usize = 1024;
+
+/// The shareable result of one lookup. `anyhow::Error` is not `Clone`, so a
+/// failure is shared by its rendered message.
+type DeployFlightResult = Result<DeployInfo, String>;
+type DeployFlight = Arc<tokio::sync::Mutex<Option<DeployFlightResult>>>;
+
+#[derive(Default)]
+struct DeployStatusCache {
+    entries: HashMap<String, DeployInfo>,
+    order: VecDeque<String>,
+}
+
+fn shared_deploy_result(result: &DeployFlightResult) -> Result<DeployInfo> {
+    match result {
+        Ok(info) => Ok(info.clone()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
 }
 
 impl NodeCliService {
@@ -337,7 +368,7 @@ impl NodeCliService {
             config.observer_grpc_port
         ))?)?
         .with_exploratory_retry_budget(Duration::from_secs(config.exploratory_retry_budget_sec));
-        let mut validator_apis = std::collections::HashMap::new();
+        let mut validator_apis = HashMap::new();
         for node in &config.node_sockets {
             let grpc_endpoint = format!("http://{}:{}", node.host, node.grpc_port);
             // A bad inventory entry must not keep the remaining validators down.
@@ -379,6 +410,8 @@ impl NodeCliService {
             queues,
             status_client,
             readiness_client,
+            deploy_cache: std::sync::Mutex::new(DeployStatusCache::default()),
+            deploy_flights: std::sync::Mutex::new(HashMap::new()),
             alerts,
             metrics,
         })
@@ -648,21 +681,107 @@ impl NodeCliService {
         }
     }
 
+    /// Return the deploy status, sharing one upstream lookup between
+    /// concurrent requests for the same ID and caching terminal verdicts.
     pub async fn get_deploy_info(&self, id: String) -> Result<DeployInfo> {
+        if let Some(cached) = self.cached_deploy_info(&id) {
+            return Ok(cached);
+        }
+        let flight = self.deploy_flight(&id);
+        let mut state = flight.lock().await;
+        if let Some(result) = state.as_ref() {
+            return shared_deploy_result(result);
+        }
+        // A lookup that finished while this task waited for the flight may
+        // have cached a terminal verdict.
+        if let Some(cached) = self.cached_deploy_info(&id) {
+            return Ok(cached);
+        }
+        let result = self.poll_deploy_info(&id).await;
+        *state = Some(match &result {
+            Ok(info) => Ok(info.clone()),
+            Err(error) => Err(error.to_string()),
+        });
+        if let Ok(info) = &result {
+            if info.finalization.is_terminal() {
+                self.cache_deploy_info(&id, info.clone());
+            }
+        }
+        drop(state);
+        self.finish_deploy_flight(&id, &flight);
+        result
+    }
+
+    fn cached_deploy_info(&self, id: &str) -> Option<DeployInfo> {
+        self.deploy_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .get(id)
+            .cloned()
+    }
+
+    fn cache_deploy_info(&self, id: &str, info: DeployInfo) {
+        let mut cache = self
+            .deploy_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.entries.contains_key(id) {
+            return;
+        }
+        while cache.entries.len() >= DEPLOY_STATUS_CACHE_CAPACITY {
+            let Some(evicted) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evicted);
+        }
+        cache.order.push_back(id.to_owned());
+        cache.entries.insert(id.to_owned(), info);
+    }
+
+    fn deploy_flight(&self, id: &str) -> DeployFlight {
+        let mut flights = self
+            .deploy_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights.len() >= DEPLOY_FLIGHTS_CAPACITY {
+            // A cancelled leader leaves no waiter behind.
+            flights.retain(|_, flight| Arc::strong_count(flight) > 1);
+        }
+        flights
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    fn finish_deploy_flight(&self, id: &str, flight: &DeployFlight) {
+        let mut flights = self
+            .deploy_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(id);
+        }
+    }
+
+    async fn poll_deploy_info(&self, id: &str) -> Result<DeployInfo> {
         let max_wait = self.config.deploy_max_wait_sec;
         let check_interval = self.config.deploy_check_interval_sec;
         let max_attempts = (max_wait / check_interval).max(1);
 
         let mut latest = None;
         for attempt in 0..max_attempts {
-            let lib_status = self.finalization_status(&id).await?;
+            let lib_status = self.finalization_status(id).await?;
 
-            let (system_deploy_error, errored) = self.fetch_deploy_error(&id).await;
+            let (system_deploy_error, errored) = self.fetch_deploy_error(id).await;
 
             if errored || system_deploy_error.is_some() {
-                self.alert_deploy_error(&id, &lib_status.state, &system_deploy_error);
+                self.alert_deploy_error(id, &lib_status.state, &system_deploy_error);
             } else if lib_status.is_terminal() && lib_status.state != "Finalized" {
-                self.report_deploy_failure(&id, &lib_status);
+                self.report_deploy_failure(id, &lib_status);
             }
 
             let info = DeployInfo {
@@ -1699,6 +1818,83 @@ mod claim_tests {
         observer.abort();
         queue.abort();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn counting_observer(
+        state: &str,
+        requests: Arc<Mutex<usize>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let finalization = serde_json::json!({
+            "state": state,
+            "rejection_count": 0,
+            "latest_block_hash": "ab".repeat(32),
+        });
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let requests = requests.clone();
+            let finalization = finalization.clone();
+            async move {
+                *requests.lock().unwrap() += 1;
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(finalization)
+                } else {
+                    Json(serde_json::json!({"errored": false}))
+                }
+            }
+        });
+        serve(app).await
+    }
+
+    fn deploy_status_config(port: u16) -> AppConfig {
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = port;
+        config.node_sockets = Vec::new();
+        config.deploy_check_interval_sec = 1;
+        config.deploy_max_wait_sec = 2;
+        config.alerts_enabled = false;
+        config
+    }
+
+    #[tokio::test]
+    async fn concurrent_deploy_lookups_share_one_upstream_poll() {
+        let requests = Arc::new(Mutex::new(0usize));
+        let (port, observer) = counting_observer("Pending", requests.clone()).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        let (first, second) = tokio::join!(
+            node.get_deploy_info(id.clone()),
+            node.get_deploy_info(id.clone())
+        );
+        assert_eq!(first.unwrap().finalization.state, "Pending");
+        assert_eq!(second.unwrap().finalization.state, "Pending");
+        // Two polls, each reading finalization and detail, for both callers.
+        assert_eq!(*requests.lock().unwrap(), 4);
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_deploy_status_is_cached_across_requests() {
+        let requests = Arc::new(Mutex::new(0usize));
+        let (port, observer) = counting_observer("Finalized", requests.clone()).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        assert_eq!(
+            node.get_deploy_info(id.clone())
+                .await
+                .unwrap()
+                .finalization
+                .state,
+            "Finalized"
+        );
+        assert_eq!(
+            node.get_deploy_info(id).await.unwrap().finalization.state,
+            "Finalized"
+        );
+        // The first call reads finalization and detail once; the second is cached.
+        assert_eq!(*requests.lock().unwrap(), 2);
+        observer.abort();
     }
 
     #[tokio::test]
