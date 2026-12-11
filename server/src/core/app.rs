@@ -10,6 +10,7 @@ use crate::{
         alerts::AlertService,
         claims::ClaimStore,
         metrics::{spawn_log_reporter, Metrics},
+        node_cli::NodeCliService,
     },
 };
 
@@ -17,9 +18,8 @@ use crate::{
 pub struct AppState {
     pub config: AppConfig,
     pub start_time: Instant,
-    pub alerts: Arc<AlertService>,
+    pub node: Arc<NodeCliService>,
     pub claims: Arc<ClaimStore>,
-    pub metrics: Arc<Metrics>,
 }
 
 pub struct Application {
@@ -50,9 +50,12 @@ impl Application {
         let state = AppState {
             config: config.clone(),
             start_time: Instant::now(),
-            alerts,
+            node: Arc::new(NodeCliService::new(
+                config.clone(),
+                alerts,
+                metrics.clone(),
+            )?),
             claims,
-            metrics: metrics.clone(),
         };
 
         let router = create_router(state);

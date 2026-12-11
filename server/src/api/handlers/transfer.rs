@@ -2,7 +2,7 @@ use crate::{
     api::models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
     services::{
         claims::ClaimError,
-        node_cli::{temporary_admission_refusal, NodeCliService, NotSubmitted, QueueCause},
+        node_cli::{temporary_admission_refusal, NotSubmitted, QueueCause},
     },
     AppState,
 };
@@ -27,15 +27,10 @@ pub async fn transfer_handler(
         )
             .into_response()
     })?;
-    let node = NodeCliService::new(
-        state.config.clone(),
-        state.alerts.clone(),
-        state.metrics.clone(),
-    );
     let deploy_id = state
         .claims
         .claim(
-            &node,
+            state.node.as_ref(),
             &request.to_address,
             &state.config.faucet_amount,
             &state.config.faucet_max_balance,

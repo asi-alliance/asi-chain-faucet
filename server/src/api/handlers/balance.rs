@@ -1,6 +1,5 @@
 use crate::{
     api::models::{ApiResult, BalanceResponse, ErrorResponse},
-    services::node_cli::NodeCliService,
     AppState,
 };
 use axum::{
@@ -25,12 +24,7 @@ pub async fn balance_handler(
             .into_response()
     })?;
 
-    let node_cli_service = NodeCliService::new(
-        state.config.clone(),
-        state.alerts.clone(),
-        state.metrics.clone(),
-    );
-    match node_cli_service.get_balance(&address).await {
+    match state.node.get_balance(&address).await {
         Ok(balance) => {
             info!(
                 "FAUCET: Balance retrieval successful for {}: {}",
