@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::services::alerts::{AlertEvent, AlertKind, AlertService};
 use crate::services::metrics::Metrics;
-use crate::utils::choose_random_node;
+use crate::utils::{choose_random_node, NodeSocket};
 use anyhow::{Context, Result};
 use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
 use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
@@ -17,6 +17,8 @@ use tracing::{error, warn};
 
 pub struct NodeCliService {
     config: AppConfig,
+    /// The validator inventory captured when the service starts.
+    node_sockets: Vec<NodeSocket>,
     observer: NodeHttp,
     queues: Vec<NodeHttp>,
     status_client: reqwest::Client,
@@ -307,9 +309,9 @@ pub struct DeployInfo {
 }
 
 impl NodeCliService {
-    /// Build the service once per process. The observer endpoint and queue
-    /// inventory are captured here; later changes to `config` do not reach the
-    /// prebuilt clients.
+    /// Build the service once per process. The observer endpoint, the client
+    /// pools and the validator inventory are captured here; later changes to
+    /// `config` do not affect them.
     pub fn new(
         config: AppConfig,
         alerts: Arc<AlertService>,
@@ -344,8 +346,10 @@ impl NodeCliService {
                 Err(error) => warn!(%host, %port, %error, "Cannot initialize queue status client"),
             }
         }
+        let node_sockets = config.node_sockets.clone();
         Ok(Self {
             config,
+            node_sockets,
             observer,
             queues,
             status_client,
@@ -419,8 +423,7 @@ impl NodeCliService {
             .as_ref()
             .context("Missing signing key")?
             .expose();
-        let node = match choose_random_node(&self.readiness_client, &self.config.node_sockets).await
-        {
+        let node = match choose_random_node(&self.readiness_client, &self.node_sockets).await {
             Ok(node) => node,
             Err(e) => {
                 self.alerts.notify(
@@ -499,13 +502,12 @@ impl NodeCliService {
             }
         };
         // The journal stores only a gRPC address. Its HTTP port must come from
-        // the current inventory, just like the ports for replacement validators.
+        // the startup inventory, just like the ports for replacement validators.
         let validators = self
-            .config
             .node_sockets
             .iter()
             .map(|node| (format!("http://{}:{}", node.host, node.grpc_port), node));
-        let original: Option<(String, &crate::utils::NodeSocket)> = validators
+        let original: Option<(String, &NodeSocket)> = validators
             .clone()
             .find(|(endpoint, _)| endpoint == &prepared.endpoint);
         let replacements = validators.filter(|(endpoint, _)| endpoint != &prepared.endpoint);
@@ -517,7 +519,7 @@ impl NodeCliService {
         for (endpoint, node) in original.into_iter().chain(replacements) {
             let checked_api = async {
                 anyhow::ensure!(
-                    !self.config.node_sockets.iter().any(|other| {
+                    !self.node_sockets.iter().any(|other| {
                         other.host == node.host
                             && other.grpc_port == node.grpc_port
                             && other.http_port != node.http_port
@@ -1990,6 +1992,30 @@ mod claim_tests {
             vec![prepared.signed.clone(), prepared.signed]
         );
         redirect.abort();
+    }
+
+    #[tokio::test]
+    async fn inventory_changes_after_startup_are_ignored() {
+        let mut prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let original = TestValidator::start(validator_status(), Ok(id)).await;
+        prepared.endpoint = original.endpoint();
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let mut node = test_service(submission_config(&[&original]));
+
+        // A conflicting entry added after startup would reject the only
+        // validator if the inventory were read at call time.
+        let mut conflicting = original.socket.clone();
+        conflicting.http_port = 1;
+        node.config.node_sockets.push(conflicting);
+
+        ClaimNode::submit(&node, &saved).await.unwrap();
+        assert_eq!(
+            *original.submitted.lock().unwrap(),
+            vec![prepared.signed.clone()]
+        );
     }
 
     #[tokio::test]

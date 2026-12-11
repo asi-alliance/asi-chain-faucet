@@ -224,6 +224,7 @@ impl AppConfig {
             self.private_key.is_some(),
             "PRIVATE_KEY environment variable is required"
         );
+        self.validate_observer_endpoint()?;
         validate_faucet_amounts(&self.faucet_amount, &self.faucet_max_balance)?;
         anyhow::ensure!(
             self.deploy_check_interval_sec > 0 && self.deploy_phlo_limit > 0,
@@ -238,6 +239,25 @@ impl AppConfig {
 
     pub fn server_address(&self) -> String {
         format!("{}:{}", self.server_host, self.server_port)
+    }
+
+    /// The observer endpoint is built once at startup, so an invalid value
+    /// must fail here with a configuration error instead of surfacing as a
+    /// generic build failure or as per-request errors.
+    fn validate_observer_endpoint(&self) -> anyhow::Result<()> {
+        let url = format!("http://{}:{}", self.observer_host, self.observer_http_port);
+        let endpoint = node_cli::Endpoint::parse(&url).map_err(|error| {
+            anyhow::anyhow!(
+                "OBSERVER_HOST={:?} and OBSERVER_HTTP_PORT={} do not form a valid node endpoint: {error}",
+                self.observer_host,
+                self.observer_http_port
+            )
+        })?;
+        anyhow::ensure!(
+            !endpoint.has_path(),
+            "OBSERVER_HOST must be a bare hostname or IP address without a scheme, path or port"
+        );
+        Ok(())
     }
 }
 
@@ -378,6 +398,36 @@ mod amount_tests {
         assert!(parse_amount(&(maximum + 1u32).to_string()).is_err());
         for invalid in ["", "-1", "1.0", "1e18", "01", "unavailable"] {
             assert!(is_eligible(invalid, &wide).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{AppConfig, Secret};
+
+    fn base_config() -> AppConfig {
+        let mut config = AppConfig::from_env().unwrap();
+        config.private_key = Some(Secret::new("01".repeat(32)));
+        config.alerts_enabled = false;
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = 40453;
+        config
+    }
+
+    #[test]
+    fn observer_host_must_form_a_bare_endpoint() {
+        let mut config = base_config();
+        assert!(config.validate().is_ok());
+
+        for (host, expected) in [
+            ("", "do not form a valid node endpoint"),
+            ("http://observer.example.com", "bare hostname or IP address"),
+            ("observer.example.com/node1", "bare hostname or IP address"),
+        ] {
+            config.observer_host = host.into();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{host:?}: {error}");
         }
     }
 }
