@@ -117,8 +117,8 @@ impl AppConfig {
 
             observer_host: env::var("OBSERVER_HOST").unwrap_or_else(|_| "localhost".to_string()),
             observer_grpc_host: Self::parse_env_non_empty("OBSERVER_GRPC_HOST"),
-            observer_grpc_port: Self::parse_env_or("OBSERVER_GRPC_PORT", 40452),
-            observer_http_port: Self::parse_env_or("OBSERVER_HTTP_PORT", 40453),
+            observer_grpc_port: Self::parse_env_port("OBSERVER_GRPC_PORT", 40452)?,
+            observer_http_port: Self::parse_env_port("OBSERVER_HTTP_PORT", 40453)?,
 
             server_host: env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
             server_port: Self::parse_env_or("SERVER_PORT", 8000),
@@ -219,6 +219,19 @@ impl AppConfig {
             .unwrap_or(default)
     }
 
+    /// A present but malformed port is an error; silently taking the default
+    /// would hide a configuration mistake.
+    fn parse_env_port(name: &str, default: u16) -> anyhow::Result<u16> {
+        match env::var(name) {
+            Ok(value) => value
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("{name}={value:?} must be a TCP port in 1..=65535")),
+            Err(env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.private_key.is_some(),
@@ -272,6 +285,7 @@ fn validate_node_endpoint(
     port_name: &str,
     port: u16,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(port != 0, "{port_name} must be a TCP port in 1..=65535");
     let url = format!("http://{host}:{port}");
     let endpoint = node_cli::Endpoint::parse(&url).map_err(|error| {
         anyhow::anyhow!(
@@ -460,6 +474,16 @@ mod endpoint_tests {
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains("OBSERVER_GRPC_HOST"), "{bad:?}: {error}");
         }
+
+        config.observer_grpc_host = None;
+        config.observer_http_port = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("OBSERVER_HTTP_PORT"), "{error}");
+
+        config.observer_http_port = 40453;
+        config.observer_grpc_port = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("OBSERVER_GRPC_PORT"), "{error}");
     }
 }
 
@@ -522,5 +546,23 @@ mod dotenv_tests {
         assert!(dotenvy::from_path(&path).is_err());
         // Startup ignores the missing file instead of aborting.
         super::load_optional_dotenv();
+    }
+
+    #[test]
+    fn observer_ports_reject_malformed_values() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_OBSERVER_PORT";
+
+        env::set_var(key, "not-a-port");
+        let error = super::AppConfig::parse_env_port(key, 40453)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+
+        env::set_var(key, "40453");
+        assert_eq!(super::AppConfig::parse_env_port(key, 40452).unwrap(), 40453);
+
+        env::remove_var(key);
+        assert_eq!(super::AppConfig::parse_env_port(key, 40452).unwrap(), 40452);
     }
 }

@@ -340,6 +340,21 @@ fn shared_deploy_result(result: &DeployFlightResult) -> Result<DeployInfo> {
     }
 }
 
+/// Cache only verdicts the observer can no longer change. A queue-local
+/// `Rejected` is excluded: another validator may still accept the deploy.
+fn cacheable_terminal(status: &DeployFinalizationStatus) -> bool {
+    matches!(status.state.as_str(), "Finalized" | "Failed" | "Expired")
+}
+
+/// The observer's `/api/deploy/{id}` detail. `known` is false when the read
+/// failed or the deploy had no detail, so a terminal verdict without confirmed
+/// execution detail is not cached.
+struct DeployDetail {
+    system_deploy_error: Option<String>,
+    errored: bool,
+    known: bool,
+}
+
 impl NodeCliService {
     /// Build the service once per process. The observer endpoint, the client
     /// pools and the validator inventory are captured here; later changes to
@@ -699,17 +714,17 @@ impl NodeCliService {
         }
         let result = self.poll_deploy_info(&id).await;
         *state = Some(match &result {
-            Ok(info) => Ok(info.clone()),
+            Ok((info, _)) => Ok(info.clone()),
             Err(error) => Err(error.to_string()),
         });
-        if let Ok(info) = &result {
-            if info.finalization.is_terminal() {
+        if let Ok((info, detail_known)) = &result {
+            if *detail_known && cacheable_terminal(&info.finalization) {
                 self.cache_deploy_info(&id, info.clone());
             }
         }
         drop(state);
         self.finish_deploy_flight(&id, &flight);
-        result
+        result.map(|(info, _)| info)
     }
 
     fn cached_deploy_info(&self, id: &str) -> Option<DeployInfo> {
@@ -748,6 +763,10 @@ impl NodeCliService {
             // A cancelled leader leaves no waiter behind.
             flights.retain(|_, flight| Arc::strong_count(flight) > 1);
         }
+        if flights.len() >= DEPLOY_FLIGHTS_CAPACITY {
+            // Every flight has a waiter; run this lookup without sharing one.
+            return Arc::new(tokio::sync::Mutex::new(None));
+        }
         flights
             .entry(id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
@@ -767,7 +786,8 @@ impl NodeCliService {
         }
     }
 
-    async fn poll_deploy_info(&self, id: &str) -> Result<DeployInfo> {
+    /// Return the deploy status and whether the execution detail was confirmed.
+    async fn poll_deploy_info(&self, id: &str) -> Result<(DeployInfo, bool)> {
         let max_wait = self.config.deploy_max_wait_sec;
         let check_interval = self.config.deploy_check_interval_sec;
         let max_attempts = (max_wait / check_interval).max(1);
@@ -776,7 +796,11 @@ impl NodeCliService {
         for attempt in 0..max_attempts {
             let lib_status = self.finalization_status(id).await?;
 
-            let (system_deploy_error, errored) = self.fetch_deploy_error(id).await;
+            let DeployDetail {
+                system_deploy_error,
+                errored,
+                known,
+            } = self.fetch_deploy_error(id).await;
 
             if errored || system_deploy_error.is_some() {
                 self.alert_deploy_error(id, &lib_status.state, &system_deploy_error);
@@ -791,9 +815,9 @@ impl NodeCliService {
             };
 
             if info.finalization.is_terminal() {
-                return Ok(info);
+                return Ok((info, known));
             }
-            latest = Some(info);
+            latest = Some((info, known));
 
             if attempt + 1 < max_attempts {
                 tokio::time::sleep(std::time::Duration::from_secs(check_interval as u64)).await;
@@ -1016,9 +1040,9 @@ impl NodeCliService {
                     .as_ref()
                     .filter(|hash| !hash.is_empty())
                     .context("Missing finalized block hash")?;
-                let (system_deploy_error, errored) = self.fetch_deploy_error(id).await;
-                if errored || system_deploy_error.is_some() {
-                    self.alert_deploy_error(id, &status.state, &system_deploy_error);
+                let detail = self.fetch_deploy_error(id).await;
+                if detail.errored || detail.system_deploy_error.is_some() {
+                    self.alert_deploy_error(id, &status.state, &detail.system_deploy_error);
                 }
                 // A vault rejection does not change canonical finality. Keep the
                 // inclusion block so reconciliation still verifies the balance.
@@ -1037,17 +1061,34 @@ impl NodeCliService {
         })
     }
 
-    /// Read `/api/deploy/{id}` and return its `(systemDeployError, errored)`.
-    /// A missing detail is not fatal: the finalization endpoint still answers.
-    async fn fetch_deploy_error(&self, id: &str) -> (Option<String>, bool) {
+    /// Read `/api/deploy/{id}` and return its `systemDeployError`, `errored`
+    /// flag and whether the detail was confirmed. A missing detail is not fatal
+    /// for the response, but it is not a confirmed success either, so `known`
+    /// stays false and the verdict is not cached.
+    async fn fetch_deploy_error(&self, id: &str) -> DeployDetail {
         // The client detail type omits `transfers`. A vault can reject a
         // transfer even when the Rholang deploy itself finalized without error.
         match self.observer.get_deploy(id).await {
-            Ok(Some(detail)) => deploy_failure(&detail),
-            Ok(None) => (None, false),
+            Ok(Some(detail)) => {
+                let (system_deploy_error, errored) = deploy_failure(&detail);
+                DeployDetail {
+                    system_deploy_error,
+                    errored,
+                    known: true,
+                }
+            }
+            Ok(None) => DeployDetail {
+                system_deploy_error: None,
+                errored: false,
+                known: false,
+            },
             Err(e) => {
                 warn!("FAUCET: Failed to fetch deploy detail for {}: {}", id, e);
-                (None, false)
+                DeployDetail {
+                    system_deploy_error: None,
+                    errored: false,
+                    known: false,
+                }
             }
         }
     }
@@ -1895,6 +1936,123 @@ mod claim_tests {
         // The first call reads finalization and detail once; the second is cached.
         assert_eq!(*requests.lock().unwrap(), 2);
         observer.abort();
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_is_not_cached_as_a_terminal_verdict() {
+        let observer_state = Arc::new(Mutex::new(serde_json::json!({
+            "state": "Pending",
+            "rejection_count": 0,
+        })));
+        let state = observer_state.clone();
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let state = state.clone();
+            async move {
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(state.lock().unwrap().clone())
+                } else {
+                    Json(serde_json::json!({"errored": false}))
+                }
+            }
+        });
+        let (observer_port, observer_task) = serve(observer).await;
+        let queue = Router::new().fallback(|| async {
+            Json(serde_json::json!({
+                "state": "Rejected",
+                "rejection_count": 1,
+                "detail": "Term failed validation",
+            }))
+        });
+        let (queue_port, queue_task) = serve(queue).await;
+        let mut config = deploy_status_config(observer_port);
+        config.node_sockets = vec![crate::utils::NodeSocket {
+            host: "127.0.0.1".into(),
+            grpc_port: queue_port,
+            http_port: queue_port,
+        }];
+        let node = test_service(config);
+        let id = "ab".repeat(64);
+
+        let first = node.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(first.finalization.state, "Rejected");
+
+        *observer_state.lock().unwrap() = serde_json::json!({
+            "state": "Finalized",
+            "rejection_count": 0,
+            "latest_block_hash": "cd".repeat(32),
+        });
+        let second = node.get_deploy_info(id).await.unwrap();
+        assert_eq!(second.finalization.state, "Finalized");
+        observer_task.abort();
+        queue_task.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_detail_failure_does_not_cache_finalized_success() {
+        use axum::response::IntoResponse;
+
+        let detail_requests = Arc::new(Mutex::new(0usize));
+        let counter = detail_requests.clone();
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let counter = counter.clone();
+            async move {
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(serde_json::json!({
+                        "state": "Finalized",
+                        "rejection_count": 0,
+                        "latest_block_hash": "cd".repeat(32),
+                    }))
+                    .into_response()
+                } else {
+                    let mut count = counter.lock().unwrap();
+                    *count += 1;
+                    if *count == 1 {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "detail unavailable",
+                        )
+                            .into_response()
+                    } else {
+                        Json(serde_json::json!({"errored": true})).into_response()
+                    }
+                }
+            }
+        });
+        let (port, observer_task) = serve(observer).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        let first = node.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(first.finalization.state, "Finalized");
+        assert!(!first.errored);
+
+        let second = node.get_deploy_info(id).await.unwrap();
+        assert_eq!(second.finalization.state, "Finalized");
+        assert!(second.errored);
+        observer_task.abort();
+    }
+
+    #[test]
+    fn deploy_flight_map_is_bounded() {
+        let node = test_service(deploy_status_config(1));
+        let held: Vec<DeployFlight> = {
+            let mut flights = node.deploy_flights.lock().unwrap();
+            (0..DEPLOY_FLIGHTS_CAPACITY)
+                .map(|index| {
+                    let flight = Arc::new(tokio::sync::Mutex::new(None));
+                    flights.insert(format!("held-{index}"), flight.clone());
+                    flight
+                })
+                .collect()
+        };
+
+        let overflow = node.deploy_flight("overflow");
+        assert_eq!(Arc::strong_count(&overflow), 1);
+        let flights = node.deploy_flights.lock().unwrap();
+        assert_eq!(flights.len(), DEPLOY_FLIGHTS_CAPACITY);
+        assert!(!flights.contains_key("overflow"));
+        drop(flights);
+        drop(held);
     }
 
     #[tokio::test]
