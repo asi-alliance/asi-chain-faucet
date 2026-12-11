@@ -307,6 +307,9 @@ pub struct DeployInfo {
 }
 
 impl NodeCliService {
+    /// Build the service once per process. The observer endpoint and queue
+    /// inventory are captured here; later changes to `config` do not reach the
+    /// prebuilt clients.
     pub fn new(
         config: AppConfig,
         alerts: Arc<AlertService>,
@@ -1620,6 +1623,10 @@ mod claim_tests {
         let (port, faucet) = serve(application.router().clone()).await;
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{port}/deploy/{}", "ab".repeat(64));
+        // A 1 s check interval and a 2 s budget make each request poll twice.
+        // Every poll reads finalization and detail from the observer and probes
+        // the one configured queue: two requests make 8 observer reads and 4
+        // queue probes.
         for _ in 0..2 {
             let body: serde_json::Value = client
                 .get(&url)
@@ -1965,12 +1972,17 @@ mod claim_tests {
         ))
         .await;
         original.socket.http_port = port;
-        let mut node = submission_service(&[&original, &replacement]);
+        let node = submission_service(&[&original, &replacement]);
         ClaimNode::submit(&node, &saved).await.unwrap();
 
+        // The inventory is fixed when the service starts, so the ambiguous
+        // entry needs its own service. Appending it keeps the original first
+        // in the lookup.
+        let mut ambiguous = submission_config(&[&original, &replacement]);
         let mut conflicting = original.socket.clone();
         conflicting.http_port = replacement.socket.http_port;
-        node.config.node_sockets.insert(0, conflicting);
+        ambiguous.node_sockets.push(conflicting);
+        let node = test_service(ambiguous);
         ClaimNode::submit(&node, &saved).await.unwrap();
         assert!(original.submitted.lock().unwrap().is_empty());
         assert_eq!(
