@@ -1,9 +1,13 @@
 use crate::utils::{tokens_to_units, NodeSocket};
+use anyhow::Context;
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
+
+pub(crate) const DEFAULT_CLAIM_OVERDUE_SEC: NonZeroU64 = NonZeroU64::new(1_800).unwrap();
 
 /// Wrapper for values that must never reach logs. `Debug` prints `***`,
 /// so secrets stay masked in `debug!("Server config = {:?}", config)`.
@@ -35,6 +39,9 @@ pub struct AppConfig {
     pub claims_directory: std::path::PathBuf,
     pub network_id: String,
     pub expected_shard_id: Option<String>,
+    /// Age at which a pending reservation raises an overdue alert. Elapsed
+    /// time never releases the reservation.
+    pub claim_overdue_sec: NonZeroU64,
 
     pub node_sockets: Vec<NodeSocket>,
     /// `host:http_port` list, rendered once at startup for alert context.
@@ -66,9 +73,16 @@ pub struct AppConfig {
     pub alert_environment: String,
 }
 
+/// Loads `.env` from the working directory or a parent when present.
+/// Existing process environment variables keep precedence, and a missing
+/// `.env` is expected when configuration is injected directly.
+fn load_optional_dotenv() {
+    let _ = dotenvy::dotenv();
+}
+
 impl AppConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        dotenv::dotenv().ok();
+        load_optional_dotenv();
 
         let node_sockets = Self::load_node_sockets().unwrap_or_default();
         let node_hosts_display = Self::render_node_hosts(&node_sockets);
@@ -96,14 +110,15 @@ impl AppConfig {
                 .into(),
             network_id: env::var("FAUCET_NETWORK_ID").unwrap_or_else(|_| "default".into()),
             expected_shard_id: Self::parse_env_non_empty("FAUCET_SHARD_ID"),
+            claim_overdue_sec: parse_claim_overdue_sec(env::var("FAUCET_CLAIM_OVERDUE_SEC"))?,
 
             node_sockets,
             node_hosts_display,
 
             observer_host: env::var("OBSERVER_HOST").unwrap_or_else(|_| "localhost".to_string()),
             observer_grpc_host: Self::parse_env_non_empty("OBSERVER_GRPC_HOST"),
-            observer_grpc_port: Self::parse_env_or("OBSERVER_GRPC_PORT", 40452),
-            observer_http_port: Self::parse_env_or("OBSERVER_HTTP_PORT", 40453),
+            observer_grpc_port: Self::parse_env_port("OBSERVER_GRPC_PORT", 40452)?,
+            observer_http_port: Self::parse_env_port("OBSERVER_HTTP_PORT", 40453)?,
 
             server_host: env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
             server_port: Self::parse_env_or("SERVER_PORT", 8000),
@@ -204,11 +219,25 @@ impl AppConfig {
             .unwrap_or(default)
     }
 
+    /// A present but malformed port is an error; silently taking the default
+    /// would hide a configuration mistake.
+    fn parse_env_port(name: &str, default: u16) -> anyhow::Result<u16> {
+        match env::var(name) {
+            Ok(value) => value
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("{name}={value:?} must be a TCP port in 1..=65535")),
+            Err(env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.private_key.is_some(),
             "PRIVATE_KEY environment variable is required"
         );
+        self.validate_observer_endpoints()?;
         validate_faucet_amounts(&self.faucet_amount, &self.faucet_max_balance)?;
         anyhow::ensure!(
             self.deploy_check_interval_sec > 0 && self.deploy_phlo_limit > 0,
@@ -224,6 +253,50 @@ impl AppConfig {
     pub fn server_address(&self) -> String {
         format!("{}:{}", self.server_host, self.server_port)
     }
+
+    /// The observer endpoints are built once at startup, so an invalid value
+    /// must fail here with a configuration error instead of surfacing as a
+    /// generic build failure or as per-request errors.
+    fn validate_observer_endpoints(&self) -> anyhow::Result<()> {
+        validate_node_endpoint(
+            "OBSERVER_HOST",
+            &self.observer_host,
+            "OBSERVER_HTTP_PORT",
+            self.observer_http_port,
+        )?;
+        let (host_name, grpc_host) = match &self.observer_grpc_host {
+            Some(host) => ("OBSERVER_GRPC_HOST", host.as_str()),
+            None => ("OBSERVER_HOST", self.observer_host.as_str()),
+        };
+        validate_node_endpoint(
+            host_name,
+            grpc_host,
+            "OBSERVER_GRPC_PORT",
+            self.observer_grpc_port,
+        )
+    }
+}
+
+/// An observer endpoint is `http://{host}:{port}` with a bare host and no
+/// path; the service builds it once, so reject a malformed value at startup.
+fn validate_node_endpoint(
+    host_name: &str,
+    host: &str,
+    port_name: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(port != 0, "{port_name} must be a TCP port in 1..=65535");
+    let url = format!("http://{host}:{port}");
+    let endpoint = node_cli::Endpoint::parse(&url).map_err(|error| {
+        anyhow::anyhow!(
+            "{host_name}={host:?} and {port_name}={port} do not form a valid node endpoint: {error}"
+        )
+    })?;
+    anyhow::ensure!(
+        !endpoint.has_path(),
+        "{host_name} must be a bare hostname or IP address without a scheme, path or port"
+    );
+    Ok(())
 }
 
 // Both environment amounts use ASI tokens. Convert exactly once at startup;
@@ -254,6 +327,17 @@ fn validate_faucet_amounts(
         "FAUCET_MAX_BALANCE must be greater than 0"
     );
     Ok(())
+}
+
+fn parse_claim_overdue_sec(value: Result<String, env::VarError>) -> anyhow::Result<NonZeroU64> {
+    match value {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .context("FAUCET_CLAIM_OVERDUE_SEC must be a positive integer in seconds"),
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_CLAIM_OVERDUE_SEC),
+        Err(error) => Err(error).context("Failed to read FAUCET_CLAIM_OVERDUE_SEC"),
+    }
 }
 
 pub fn is_eligible(balance: &str, ceiling: &num_bigint::BigUint) -> anyhow::Result<bool> {
@@ -298,6 +382,26 @@ mod amount_tests {
     }
 
     #[test]
+    fn overdue_threshold_defaults_only_when_unset() {
+        use super::parse_claim_overdue_sec;
+
+        assert_eq!(
+            parse_claim_overdue_sec(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .get(),
+            1800
+        );
+        assert_eq!(
+            parse_claim_overdue_sec(Ok(" 90 ".into())).unwrap().get(),
+            90
+        );
+        for value in ["0", "-1", "", "2m", "18446744073709551616"] {
+            let error = parse_claim_overdue_sec(Ok(value.into())).unwrap_err();
+            assert!(error.to_string().contains("FAUCET_CLAIM_OVERDUE_SEC"));
+        }
+    }
+
+    #[test]
     fn eligibility_is_exact_at_both_precisions() {
         for decimals in [8, 18] {
             let ceiling = tokens_to_units("10", decimals).unwrap();
@@ -333,5 +437,132 @@ mod amount_tests {
         for invalid in ["", "-1", "1.0", "1e18", "01", "unavailable"] {
             assert!(is_eligible(invalid, &wide).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{AppConfig, Secret};
+
+    fn base_config() -> AppConfig {
+        let mut config = AppConfig::from_env().unwrap();
+        config.private_key = Some(Secret::new("01".repeat(32)));
+        config.alerts_enabled = false;
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = 40453;
+        config
+    }
+
+    #[test]
+    fn observer_host_must_form_a_bare_endpoint() {
+        let mut config = base_config();
+        assert!(config.validate().is_ok());
+
+        for (host, expected) in [
+            ("", "do not form a valid node endpoint"),
+            ("http://observer.example.com", "bare hostname or IP address"),
+            ("observer.example.com/node1", "bare hostname or IP address"),
+        ] {
+            config.observer_host = host.into();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{host:?}: {error}");
+        }
+
+        config.observer_host = "127.0.0.1".into();
+        for bad in ["http://observer.example.com", "observer.example.com/grpc"] {
+            config.observer_grpc_host = Some(bad.into());
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("OBSERVER_GRPC_HOST"), "{bad:?}: {error}");
+        }
+
+        config.observer_grpc_host = None;
+        config.observer_http_port = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("OBSERVER_HTTP_PORT"), "{error}");
+
+        config.observer_http_port = 40453;
+        config.observer_grpc_port = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("OBSERVER_GRPC_PORT"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    // These tests mutate process environment variables, so they must not run
+    // concurrently with each other.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // dotenvy::dotenv() uses the same loader as from_path, so these tests
+    // exercise the startup precedence and missing-file behavior.
+    fn dotenv_file(name: &str, contents: &str) -> PathBuf {
+        let directory =
+            env::temp_dir().join(format!("asi-faucet-dotenv-{name}-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("create dotenv test directory");
+        let path = directory.join(".env");
+        fs::write(&path, contents).expect("write dotenv test file");
+        path
+    }
+
+    #[test]
+    fn process_environment_takes_precedence_over_dotenv() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_DOTENV_PRECEDENCE";
+        let path = dotenv_file("precedence", &format!("{key}=from-file\n"));
+
+        env::set_var(key, "from-process");
+        dotenvy::from_path(&path).expect("load dotenv file");
+        assert_eq!(env::var(key).as_deref(), Ok("from-process"));
+
+        env::remove_var(key);
+        fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+    }
+
+    #[test]
+    fn dotenv_supplies_values_when_environment_is_unset() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_DOTENV_FILE_VALUE";
+        let path = dotenv_file("value", &format!("{key}=from-file\n"));
+
+        env::remove_var(key);
+        dotenvy::from_path(&path).expect("load dotenv file");
+        assert_eq!(env::var(key).as_deref(), Ok("from-file"));
+
+        env::remove_var(key);
+        fs::remove_dir_all(path.parent().expect("test directory")).expect("remove test directory");
+    }
+
+    #[test]
+    fn missing_dotenv_file_is_optional() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let path = env::temp_dir().join("asi-faucet-dotenv-does-not-exist");
+        let _ = fs::remove_file(&path);
+
+        assert!(dotenvy::from_path(&path).is_err());
+        // Startup ignores the missing file instead of aborting.
+        super::load_optional_dotenv();
+    }
+
+    #[test]
+    fn observer_ports_reject_malformed_values() {
+        let _guard = ENV_LOCK.lock().expect("lock dotenv tests");
+        let key = "ASI_FAUCET_TEST_OBSERVER_PORT";
+
+        env::set_var(key, "not-a-port");
+        let error = super::AppConfig::parse_env_port(key, 40453)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+
+        env::set_var(key, "40453");
+        assert_eq!(super::AppConfig::parse_env_port(key, 40452).unwrap(), 40453);
+
+        env::remove_var(key);
+        assert_eq!(super::AppConfig::parse_env_port(key, 40452).unwrap(), 40452);
     }
 }

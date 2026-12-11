@@ -1,6 +1,8 @@
 //! Durable admission control. A signed deploy is journaled before any submission.
 //! Locks are advisory OS locks, shared by processes using the same local volume.
+use super::metrics::Metrics;
 use super::node_cli::{ConfirmedRefusals, QueueCause};
+use crate::config::DEFAULT_CLAIM_OVERDUE_SEC;
 use anyhow::{Context, Result};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,7 @@ pub(crate) trait ClaimNode {
     async fn prepare(&self, address: &str) -> Result<Vec<u8>>;
     fn deploy_id(&self, signed: &[u8]) -> Result<String>;
     async fn submit(&self, signed: &[u8]) -> Result<()>;
-    async fn status(&self, id: &str) -> Result<ClaimStatus>;
+    async fn status(&self, id: &str, saved: &[u8]) -> Result<ClaimStatus>;
 }
 
 pub(crate) enum ClaimStatus {
@@ -55,6 +57,16 @@ struct Reservation {
     amount: String,
     deploy_id: String,
     signed: Vec<u8>,
+    /// When the deploy was first prepared. Journals written before issue #53
+    /// omit this field; their age is derived from the journal file time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_at: Option<SystemTime>,
+}
+
+/// Notification boundary for an overdue pending reservation. The production
+/// sink is [`super::alerts::AlertService`], which throttles per event kind.
+pub(crate) trait ReservationAlertSink: Send + Sync {
+    fn pending_overdue(self: Arc<Self>, deploy_id: &str, age: Duration, threshold: Duration);
 }
 
 // The ordinary record is written before every send. A crash in flight or a
@@ -102,12 +114,20 @@ impl JournalEntry {
 
 // Bound both active admissions and detached persistence work after cancellation.
 // A permit stays with the OS lock until its final close on the blocking pool.
+#[cfg(not(test))]
 const MAX_ACTIVE_CLAIMS: usize = 16;
 
 fn persistence_slots() -> Arc<tokio::sync::Semaphore> {
+    // The suite runs many independent stores in parallel, so the production
+    // process-wide budget would make unrelated tests fail admission.
+    #[cfg(test)]
+    const CAPACITY: usize = 256;
+    #[cfg(not(test))]
+    const CAPACITY: usize = MAX_ACTIVE_CLAIMS;
+
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SLOTS
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CLAIMS)))
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(CAPACITY)))
         .clone()
 }
 
@@ -147,6 +167,20 @@ impl Drop for ClaimGuard {
 }
 
 impl ClaimGuard {
+    async fn sync_existing(&mut self) -> Result<()> {
+        let journal = self.0.take().expect("claim owns its journal");
+        let guard = tokio::task::spawn_blocking(move || {
+            // A prior rename may be visible even if its directory sync failed.
+            File::open(&journal.path)?.sync_all()?;
+            journal.sync_directory()?;
+            Ok::<_, anyhow::Error>(Self(Some(journal), tokio::runtime::Handle::current()))
+        })
+        .await
+        .context("Claim persistence worker failed")??;
+        *self = guard;
+        Ok(())
+    }
+
     async fn save<T: Serialize + Send + 'static>(&mut self, reservation: T) -> Result<T> {
         let journal = self.0.take().expect("claim owns its journal");
         let (guard, reservation) = tokio::task::spawn_blocking(move || {
@@ -186,6 +220,9 @@ impl ClaimGuard {
 pub struct ClaimStore {
     directory: PathBuf,
     slots: Arc<tokio::sync::Semaphore>,
+    overdue_after: Duration,
+    alerts: Option<Arc<dyn ReservationAlertSink>>,
+    metrics: Arc<Metrics>,
     #[cfg(test)]
     read_gate: Option<Arc<IoGate>>,
     #[cfg(test)]
@@ -271,6 +308,9 @@ impl ClaimStore {
         Ok(Self {
             directory,
             slots: persistence_slots(),
+            overdue_after: Duration::from_secs(DEFAULT_CLAIM_OVERDUE_SEC.get()),
+            alerts: None,
+            metrics: Arc::new(Metrics::new()),
             #[cfg(test)]
             read_gate: None,
             #[cfg(test)]
@@ -278,6 +318,20 @@ impl ClaimStore {
             #[cfg(test)]
             fail_directory_sync: false,
         })
+    }
+
+    /// Attach the overdue threshold, alert sink and shared metrics. Called once
+    /// during application startup; the defaults keep the store usable in tests.
+    pub(crate) fn with_observability(
+        mut self,
+        overdue_after: Duration,
+        alerts: Option<Arc<dyn ReservationAlertSink>>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        self.overdue_after = overdue_after;
+        self.alerts = alerts;
+        self.metrics = metrics;
+        self
     }
 
     pub(crate) async fn claim(
@@ -299,7 +353,7 @@ impl ClaimStore {
         let (read_gate, save_gate) = (self.read_gate.clone(), self.save_gate.clone());
         #[cfg(test)]
         let fail_directory_sync = self.fail_directory_sync;
-        let (mut guard, existing) = tokio::task::spawn_blocking(move || {
+        let (mut guard, existing, journal_modified) = tokio::task::spawn_blocking(move || {
             let lock = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -332,23 +386,30 @@ impl ClaimStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(anyhow::Error::from(error).into()),
             };
-            if existing.is_some() {
-                // Repair durability if a previous writer renamed the journal
-                // but failed its directory sync. Never resend merely visible bytes.
-                File::open(&journal.path)
-                    .and_then(|file| file.sync_all())
-                    .map_err(anyhow::Error::from)?;
-                journal.sync_directory()?;
-            }
+            // Legacy reservations predate `reserved_at`. Their last journal
+            // write is the best available age origin.
+            let journal_modified = existing
+                .as_ref()
+                .and_then(|_| fs::metadata(&journal.path).ok())
+                .and_then(|metadata| metadata.modified().ok());
             Ok((
                 ClaimGuard(Some(journal), tokio::runtime::Handle::current()),
                 existing,
+                journal_modified,
             ))
         })
         .await
         .context("Claim admission worker failed")??;
         let result = self
-            .claim_locked(&mut guard, existing, node, address, amount, ceiling)
+            .claim_locked(
+                &mut guard,
+                existing,
+                journal_modified,
+                node,
+                address,
+                amount,
+                ceiling,
+            )
             .await;
         guard.release().await?;
         result
@@ -358,6 +419,7 @@ impl ClaimStore {
         &self,
         guard: &mut ClaimGuard,
         existing: Option<JournalEntry>,
+        journal_modified: Option<SystemTime>,
         node: &impl ClaimNode,
         address: &str,
         amount: &BigUint,
@@ -366,7 +428,7 @@ impl ClaimStore {
         // The guard stays held across eligibility, preparation and submission.
         let mut finalized_balance = None;
         if let Some(entry) = existing {
-            let (reservation, history, refresh, expired) = match entry {
+            let (mut reservation, history, refresh, expired) = match entry {
                 JournalEntry::PossiblySubmitted(reservation) => (
                     reservation,
                     SubmissionHistory::PossiblyAccepted,
@@ -388,8 +450,31 @@ impl ClaimStore {
             if node.deploy_id(&reservation.signed)? != reservation.deploy_id {
                 return Err(anyhow::anyhow!("Corrupt claim journal").into());
             }
-            match node.status(&reservation.deploy_id).await? {
+            match node
+                .status(&reservation.deploy_id, &reservation.signed)
+                .await?
+            {
                 ClaimStatus::Pending => {
+                    // The Unix epoch is the oldest time the journal can
+                    // serialize if a legacy timestamp is missing or older.
+                    let epoch = SystemTime::UNIX_EPOCH;
+                    let reserved_at = *reservation
+                        .reserved_at
+                        .get_or_insert_with(|| journal_modified.unwrap_or(epoch).max(epoch));
+                    let age = SystemTime::now()
+                        .duration_since(reserved_at)
+                        .unwrap_or(Duration::ZERO);
+                    let overdue = age >= self.overdue_after;
+                    self.metrics.record_pending(age, overdue);
+                    if overdue {
+                        if let Some(alerts) = &self.alerts {
+                            alerts.clone().pending_overdue(
+                                &reservation.deploy_id,
+                                age,
+                                self.overdue_after,
+                            );
+                        }
+                    }
                     if let Some(refresh) = refresh {
                         if let Ok(remaining) = refresh.after.duration_since(SystemTime::now()) {
                             return Err(ClaimError::WaitingForFreshDeploy {
@@ -413,7 +498,9 @@ impl ClaimStore {
                     // lagging finalization must never reopen the old eligibility window.
                     finalized_balance = Some(node.balance(address, Some(&block)).await?);
                 }
-                ClaimStatus::Failed | ClaimStatus::Expired => {}
+                ClaimStatus::Failed | ClaimStatus::Expired => {
+                    self.metrics.record_deploy_failure();
+                }
             }
         }
         let balance = match finalized_balance {
@@ -429,6 +516,7 @@ impl ClaimStore {
             amount: amount.to_string(),
             deploy_id: deploy_id.clone(),
             signed,
+            reserved_at: Some(SystemTime::now()),
         };
         Self::submit_reserved(
             guard,
@@ -450,6 +538,7 @@ impl ClaimStore {
             // Clear any refusal proof durably before exposing the bytes to a node.
             guard.save(reservation).await?
         } else {
+            guard.sync_existing().await?;
             reservation
         };
         let deploy_id = reservation.deploy_id.clone();
@@ -473,6 +562,7 @@ impl ClaimStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::metrics::Metrics;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
@@ -560,7 +650,7 @@ mod tests {
             anyhow::ensure!(!self.unknown.load(Ordering::SeqCst), "submission timed out");
             Ok(())
         }
-        async fn status(&self, _: &str) -> Result<ClaimStatus> {
+        async fn status(&self, _: &str, _: &[u8]) -> Result<ClaimStatus> {
             anyhow::ensure!(
                 !self.unavailable.load(Ordering::SeqCst),
                 "observer unavailable"
@@ -573,6 +663,31 @@ mod tests {
             })
         }
     }
+    #[derive(Default)]
+    struct TestAlerts {
+        calls: Mutex<Vec<(String, Duration)>>,
+    }
+
+    impl ReservationAlertSink for TestAlerts {
+        fn pending_overdue(self: Arc<Self>, deploy_id: &str, age: Duration, _: Duration) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((deploy_id.to_string(), age));
+        }
+    }
+
+    fn observe(
+        store: &mut ClaimStore,
+        alerts: &Arc<TestAlerts>,
+        metrics: &Arc<Metrics>,
+        overdue_after: Duration,
+    ) {
+        store.overdue_after = overdue_after;
+        store.alerts = Some(alerts.clone());
+        store.metrics = metrics.clone();
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
@@ -922,13 +1037,14 @@ mod tests {
     #[tokio::test]
     async fn finalization_requires_updated_balance_and_keeps_strict_boundary() {
         let directory = Directory::new();
-        let store = directory.store("network").await;
+        let mut store = directory.store("network").await;
         let node = FakeNode::new();
         store
             .claim(&node, "recipient", &amount(), &amount())
             .await
             .unwrap();
         *node.state.lock().unwrap() = "Finalized".into();
+        store.fail_directory_sync = true;
         for balance in ["10", "11"] {
             *node.finalized_balance.lock().unwrap() = balance.into();
             assert!(matches!(
@@ -936,6 +1052,8 @@ mod tests {
                 Err(ClaimError::Ineligible)
             ));
         }
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+        store.fail_directory_sync = false;
         node.unavailable.store(true, Ordering::SeqCst);
         assert!(store
             .claim(&node, "recipient", &amount(), &amount())
@@ -1022,6 +1140,7 @@ mod tests {
             .claim_locked(
                 &mut guard,
                 Some(previous),
+                None,
                 &node,
                 "recipient",
                 &value,
@@ -1192,12 +1311,14 @@ mod tests {
         assert!(!store.directory.join("recipient.json").exists());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(matches!(
-            store
-                .claim(node.as_ref(), "another", &amount(), &amount())
-                .await,
-            Err(ClaimError::Unavailable(_))
-        ));
+        for address in ["recipient", "another"] {
+            assert!(matches!(
+                store
+                    .claim(node.as_ref(), address, &amount(), &amount())
+                    .await,
+                Err(ClaimError::Unavailable(_))
+            ));
+        }
         assert!(matches!(
             other_process
                 .claim(node.as_ref(), "recipient", &amount(), &amount())
@@ -1314,5 +1435,222 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+    }
+
+    fn rewrite_reserved_at(path: &Path, reserved_at: SystemTime) -> Vec<u8> {
+        let mut entry: JournalEntry = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        match &mut entry {
+            JournalEntry::PossiblySubmitted(reservation) => {
+                reservation.reserved_at = Some(reserved_at)
+            }
+            JournalEntry::Refused { refused, .. } => refused.reserved_at = Some(reserved_at),
+        }
+        let bytes = serde_json::to_vec(&entry).unwrap();
+        fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn legacy_journal_age_comes_from_file_time_and_never_releases() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let path = directory
+            .store("network")
+            .await
+            .directory
+            .join("recipient.json");
+        // A journal written before `reserved_at` existed.
+        let signed = node.prepare("recipient").await.unwrap();
+        let legacy = serde_json::json!({
+            "amount": value.to_string(),
+            "deploy_id": "deploy1",
+            "signed": signed,
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&path, &legacy_bytes).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+
+        let alerts = Arc::new(TestAlerts::default());
+        let metrics = Arc::new(Metrics::new());
+        let mut store = directory.store("network").await;
+        observe(&mut store, &alerts, &metrics, Duration::from_secs(60));
+
+        assert_eq!(
+            store
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        // The legacy reservation was replayed, not replaced.
+        assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.pending_claim_observations_total, 1);
+        assert_eq!(snapshot.overdue_pending_claim_observations_total, 1);
+        assert!(snapshot.pending_claim_age_seconds >= 7000);
+        let calls = alerts.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "deploy1");
+        assert!(calls[0].1.as_secs() >= 7000);
+    }
+
+    #[tokio::test]
+    async fn legacy_refusal_with_pre_epoch_file_time_can_be_replayed() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let store = directory.store("network").await;
+        let path = store.directory.join("recipient.json");
+        let signed = node.prepare("recipient").await.unwrap();
+        let legacy = serde_json::json!({
+            "refused": {"amount": value.to_string(), "deploy_id": "deploy1", "signed": signed},
+            "refresh": null,
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(60))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        let reservation: Reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reservation.reserved_at, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn reservation_age_survives_retries_and_restarts() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        node.unknown.store(true, Ordering::SeqCst);
+        let value = amount();
+        let store = directory.store("network").await;
+        assert!(matches!(
+            store
+                .claim(&node, "recipient", &value, &value)
+                .await,
+            Err(ClaimError::Submission { deploy_id, .. }) if deploy_id == "deploy1"
+        ));
+        let path = store.directory.join("recipient.json");
+        let first: Reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(first.reserved_at.is_some());
+
+        // Advance elapsed time without sleeping so the persisted age is observable.
+        let older = SystemTime::now() - Duration::from_secs(3600);
+        rewrite_reserved_at(&path, older);
+        node.unknown.store(false, Ordering::SeqCst);
+
+        let alerts = Arc::new(TestAlerts::default());
+        let metrics = Arc::new(Metrics::new());
+        let mut reopened = directory.store("network").await;
+        observe(&mut reopened, &alerts, &metrics, Duration::from_secs(60));
+        assert_eq!(
+            reopened
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        let retried: Reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(retried.reserved_at, Some(older));
+
+        let mut restarted = directory.store("network").await;
+        observe(&mut restarted, &alerts, &metrics, Duration::from_secs(60));
+        assert_eq!(
+            restarted
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        let restarted_reservation: Reservation =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restarted_reservation.reserved_at, Some(older));
+
+        assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]; 3]);
+        assert_eq!(alerts.calls.lock().unwrap().len(), 2);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.pending_claim_observations_total, 2);
+        assert_eq!(snapshot.overdue_pending_claim_observations_total, 2);
+        assert!(snapshot.pending_claim_max_age_seconds >= 3500);
+    }
+
+    #[tokio::test]
+    async fn elapsed_age_alone_never_releases_a_pending_reservation() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let value = amount();
+        let store = directory.store("network").await;
+        assert_eq!(
+            store
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+        let path = store.directory.join("recipient.json");
+        // Far beyond any configured threshold; only node status can release it.
+        let journal_bytes = rewrite_reserved_at(&path, SystemTime::UNIX_EPOCH);
+
+        let alerts = Arc::new(TestAlerts::default());
+        let metrics = Arc::new(Metrics::new());
+        let mut reopened = directory.store("network").await;
+        observe(&mut reopened, &alerts, &metrics, Duration::from_secs(1));
+        assert_eq!(
+            reopened
+                .claim(&node, "recipient", &value, &value)
+                .await
+                .unwrap(),
+            "deploy1"
+        );
+
+        assert_eq!(fs::read(&path).unwrap(), journal_bytes);
+        assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]; 2]);
+        assert_eq!(alerts.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            metrics.snapshot().overdue_pending_claim_observations_total,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_failures_are_counted_as_deploy_failures() {
+        let directory = Directory::new();
+        let node = FakeNode::new();
+        let metrics = Arc::new(Metrics::new());
+        let mut store = directory.store("network").await;
+        store.metrics = metrics.clone();
+        store
+            .claim(&node, "recipient", &amount(), &amount())
+            .await
+            .unwrap();
+        *node.state.lock().unwrap() = "Failed".into();
+        assert_eq!(
+            store
+                .claim(&node, "recipient", &amount(), &amount())
+                .await
+                .unwrap(),
+            "deploy2"
+        );
+        assert_eq!(metrics.snapshot().deploy_failures_total, 1);
     }
 }

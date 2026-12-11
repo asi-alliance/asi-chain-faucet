@@ -63,11 +63,22 @@ Review all three values together and check the effective ASI and atomic
 amounts in startup logs.
 
 The observer must serve `/api/balance/{address}` and
-`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
-as an error when querying deploy status. Keep
-`FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
+`/api/deploy-finalization-status/{id}`. Claim recovery additionally sends the
+saved signed deploy to `POST /api/deploy-finalization-status` and verifies a
+reconciled expiry against `/api/status` (`deployLifespan`, `maxParentDepth` and
+`lastFinalizedBlockNumber`). These require a node build with saved-deploy
+reconciliation (f1r3node-rust #1180); an observer without the reconciliation
+endpoint keeps signature-only results, so a never-observed deploy remains
+pending, and missing finalization support is reported as an error when querying
+deploy status. The faucet checks the observer's network and shard against the
+saved claim before accepting a terminal verdict. Keep `FAUCET_CLAIMS_DIR` and
+`FAUCET_NETWORK_ID` stable across upgrades. See
 [inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
-for claims that remain pending.
+for claims that remain pending and legacy reservations without an original
+network snapshot. Entries written before `reserved_at` was added are aged from
+the journal file time.
+Review `FAUCET_CLAIM_OVERDUE_SEC` (default 1800 seconds) for the pending-claim
+alert threshold.
 
 ---
 
@@ -100,6 +111,7 @@ src/
     ├── mod.rs
     ├── alerts.rs        # Mattermost notifications
     ├── claims.rs        # Durable per-recipient reservations
+    ├── metrics.rs       # Process-local claim metrics and log snapshots
     └── node_cli.rs      # Blockchain interaction service
 ```
 
@@ -124,6 +136,7 @@ src/
 - Configure `OBSERVER_HOST`, `OBSERVER_GRPC_PORT` and `OBSERVER_HTTP_PORT`. Set `OBSERVER_GRPC_HOST` when the HTTP host is a load balancer and gRPC uses a direct observer.
 - Initial balance reads use gRPC, with one finalized HTTP balance read on transport or service unavailability. Claim reconciliation verifies the inclusion block and finalized height over HTTP.
 - Deploy status via `GET /api/deploy-finalization-status/{id}` (HTTP)
+- Saved-deploy reconciliation via `POST /api/deploy-finalization-status` (HTTP), with expiry evidence checked against `/api/status`
 
 ---
 
@@ -155,9 +168,12 @@ OBSERVER_HTTP_PORT=40453       # default: 40453
 ALERTS_ENABLED=false           # default: false
 MATTERMOST_WEBHOOK_URL=        # required when ALERTS_ENABLED=true
 ALERT_ENVIRONMENT=unknown      # environment label shown in alerts
+FAUCET_CLAIM_OVERDUE_SEC=1800  # pending-claim alert threshold; never releases
 ```
 
-**Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable or a transfer or deploy fails. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list and webhook setup.
+**Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable, a transfer or deploy fails, or a pending reservation stays reserved past `FAUCET_CLAIM_OVERDUE_SEC`. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list, webhook setup and the [manual recovery guide](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation).
+
+**Claim metrics:** pending-age and deploy-failure counters/gauges are process-local and logged as changed snapshots at most once per minute. There is no public metrics endpoint; see [CONFIGURATION.md](CONFIGURATION.md#claim-metrics).
 
 **Token precision:** Set `FAUCET_TOKEN_DECIMALS` to the chain's actual precision (default 18). The frontend reads precision and exact atomic limits from the backend's `/config` endpoint.
 

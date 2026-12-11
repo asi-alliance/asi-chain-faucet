@@ -1,21 +1,36 @@
 use crate::config::AppConfig;
 use crate::services::alerts::{AlertEvent, AlertKind, AlertService};
-use crate::utils::choose_random_node;
+use crate::services::metrics::Metrics;
+use crate::utils::{choose_random_node, NodeSocket};
 use anyhow::{Context, Result};
+use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
 use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
 use node_cli::vault::build_transfer_rholang;
-use node_cli::{
-    ConnectionConfig, DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi,
-    F1r3flyConnectionManager, NodeHttp, SigningKey,
-};
+use node_cli::{DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi, NodeHttp, SigningKey};
+use prost::Message as _;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
 
-#[derive(Clone)]
 pub struct NodeCliService {
     config: AppConfig,
+    /// The validator inventory captured when the service starts.
+    node_sockets: Vec<NodeSocket>,
+    observer: NodeHttp,
+    /// Read-only gRPC client for balance queries; shares one channel.
+    observer_grpc: F1r3flyApi,
+    /// One gRPC client per distinct validator endpoint; clones share channels.
+    validator_apis: HashMap<String, F1r3flyApi>,
+    queues: Vec<NodeHttp>,
+    status_client: reqwest::Client,
+    readiness_client: reqwest::Client,
+    /// Terminal deploy verdicts, answerable without another upstream lookup.
+    deploy_cache: std::sync::Mutex<DeployStatusCache>,
+    /// One shared lookup per deploy ID while it is in flight.
+    deploy_flights: std::sync::Mutex<HashMap<String, DeployFlight>>,
     alerts: Arc<AlertService>,
+    metrics: Arc<Metrics>,
 }
 
 /// Stable names used by the queue on its public API.
@@ -170,23 +185,109 @@ impl TransferCompatibility {
     }
 }
 
-async fn read_node_status(host: &str, http_port: u16) -> Result<NodeStatus> {
+async fn read_node_status(
+    client: &reqwest::Client,
+    host: &str,
+    http_port: u16,
+) -> Result<NodeStatus> {
     let endpoint = Endpoint::parse(&format!("http://{host}:{http_port}"))?;
     // A redirect could supply a different node's identity.
-    let response = reqwest::Client::builder()
-        .connect_timeout(endpoint.connect_timeout())
-        .timeout(endpoint.request_timeout())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(format!("{endpoint}/api/status"))
-        .send()
-        .await?;
+    let response = client.get(format!("{endpoint}/api/status")).send().await?;
     anyhow::ensure!(
         response.status().is_success(),
         "Node status at {endpoint} returned HTTP {}",
         response.status()
     );
     response.json().await.context("Invalid node status")
+}
+
+/// The node bounds deploy reconciliation by the citability horizon
+/// (`maxParentDepth`) plus its merge floor-distance allowance. This mirrors
+/// `MAX_FLOOR_DISTANCE_BLOCKS` in f1r3node-rust
+/// (`casper/src/rust/util/rholang/interpreter_util.rs`). A larger value can
+/// only delay release; a smaller value weakens this independent check without
+/// bypassing the node's own bound.
+const MAX_FLOOR_DISTANCE_BLOCKS: i64 = 256;
+
+/// A deploy-finalization answer from the observer's reconciled endpoint. The
+/// basis names the finalized floor a never-observed verdict was judged against.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ReconciledFinalizationStatus {
+    state: String,
+    #[serde(default)]
+    rejection_count: u32,
+    #[serde(default)]
+    latest_block_hash: Option<String>,
+    #[serde(default)]
+    basis_block_hash: Option<String>,
+    #[serde(default)]
+    basis_block_height: Option<i64>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+impl ReconciledFinalizationStatus {
+    fn into_parts(self) -> (DeployFinalizationStatus, Option<String>, Option<i64>) {
+        (
+            DeployFinalizationStatus {
+                state: self.state,
+                rejection_count: self.rejection_count,
+                latest_block_hash: self.latest_block_hash,
+                queue_state: None,
+                detail: self.detail,
+            },
+            self.basis_block_hash,
+            self.basis_block_height,
+        )
+    }
+}
+
+/// The observer identity and chain parameters used to reconcile a saved claim.
+#[derive(Debug, serde::Deserialize)]
+struct ReconciliationChainStatus {
+    #[serde(rename = "networkId")]
+    network_id: String,
+    #[serde(rename = "shardId")]
+    shard_id: String,
+    #[serde(rename = "deployLifespan", default)]
+    deploy_lifespan: Option<i64>,
+    #[serde(rename = "maxParentDepth", default)]
+    max_parent_depth: Option<i64>,
+    #[serde(rename = "lastFinalizedBlockNumber", default)]
+    last_finalized_block_number: Option<i64>,
+}
+
+/// Encode the persisted signed deploy as the node's own deploy request. The
+/// node verifies these exact signed fields before it reconciles a signature it
+/// has never observed.
+fn observer_deploy(signed: &[u8]) -> Result<(DeployData, serde_json::Value)> {
+    let proto = f1r3fly_models::casper::DeployDataProto::decode(signed)
+        .context("Invalid stored deploy protobuf")?;
+    let signed = DeployData::from_proto(proto)
+        .map_err(|error| anyhow::anyhow!("Invalid stored deploy: {error}"))?;
+    let request = f1r3fly_models::rust::deploy_request::DeployRequest::from_signed(&signed);
+    let body = serde_json::to_value(request).context("Unable to encode observer deploy request")?;
+    Ok((signed.data, body))
+}
+
+/// The node's strict expiry boundary: the saved deploy's post-validity
+/// carrier, the merge floor-distance allowance and the citability horizon.
+/// `None` means unlimited contestability or missing chain parameters, which
+/// can never prove expiry.
+fn expiry_bound(valid_after: i64, deploy_lifespan: i64, max_parent_depth: i64) -> Option<i64> {
+    if deploy_lifespan < 0 || max_parent_depth < 0 || max_parent_depth == i64::from(i32::MAX) {
+        return None;
+    }
+    Some(
+        valid_after
+            .saturating_add(deploy_lifespan)
+            .saturating_add(max_parent_depth)
+            .saturating_add(MAX_FLOOR_DISTANCE_BLOCKS),
+    )
+}
+
+fn is_block_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn transfer_deploy_options(configured_limit: i64, status: NodeStatus) -> Result<DeployOptions> {
@@ -207,23 +308,136 @@ fn transfer_deploy_options(configured_limit: i64, status: NodeStatus) -> Result<
 /// Deploy status enriched with the node's `/api/deploy/{id}` detail so callers
 /// can surface a `systemDeployError` (e.g. insufficient funds) that the
 /// finalization endpoint alone does not report.
+#[derive(Clone)]
 pub struct DeployInfo {
     pub finalization: DeployFinalizationStatus,
     pub system_deploy_error: Option<String>,
     pub errored: bool,
 }
 
+/// Terminal deploy statuses never change, so a bounded cache answers repeat
+/// polls without another upstream lookup.
+const DEPLOY_STATUS_CACHE_CAPACITY: usize = 1024;
+/// In-flight lookups are shared per deploy ID. The cap bounds entries left
+/// behind by cancelled requests.
+const DEPLOY_FLIGHTS_CAPACITY: usize = 1024;
+
+/// The shareable result of one lookup. `anyhow::Error` is not `Clone`, so a
+/// failure is shared by its rendered message.
+type DeployFlightResult = Result<DeployInfo, String>;
+type DeployFlight = Arc<tokio::sync::Mutex<Option<DeployFlightResult>>>;
+
+#[derive(Default)]
+struct DeployStatusCache {
+    entries: HashMap<String, DeployInfo>,
+    order: VecDeque<String>,
+}
+
+fn shared_deploy_result(result: &DeployFlightResult) -> Result<DeployInfo> {
+    match result {
+        Ok(info) => Ok(info.clone()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
+/// Cache only verdicts the observer can no longer change. A queue-local
+/// `Rejected` is excluded: another validator may still accept the deploy.
+fn cacheable_terminal(status: &DeployFinalizationStatus) -> bool {
+    matches!(status.state.as_str(), "Finalized" | "Failed" | "Expired")
+}
+
+/// The observer's `/api/deploy/{id}` detail. `known` is false when the read
+/// failed or the deploy had no detail, so a terminal verdict without confirmed
+/// execution detail is not cached.
+struct DeployDetail {
+    system_deploy_error: Option<String>,
+    errored: bool,
+    known: bool,
+}
+
 impl NodeCliService {
-    pub fn new(config: AppConfig, alerts: Arc<AlertService>) -> Self {
-        Self { config, alerts }
+    /// Build the service once per process. The observer endpoint, the client
+    /// pools and the validator inventory are captured here; later changes to
+    /// `config` do not affect them.
+    pub fn new(
+        config: AppConfig,
+        alerts: Arc<AlertService>,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
+        let endpoint = Endpoint::parse(&format!(
+            "http://{}:{}",
+            config.observer_host, config.observer_http_port
+        ))?;
+        let status_client = reqwest::Client::builder()
+            .connect_timeout(endpoint.connect_timeout())
+            .timeout(endpoint.request_timeout())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let observer = NodeHttp::new(endpoint)?;
+        let observer_grpc_host = config
+            .observer_grpc_host
+            .as_deref()
+            .unwrap_or(&config.observer_host);
+        let observer_grpc = F1r3flyApi::new(Endpoint::parse(&format!(
+            "http://{observer_grpc_host}:{}",
+            config.observer_grpc_port
+        ))?)?
+        .with_exploratory_retry_budget(Duration::from_secs(config.exploratory_retry_budget_sec));
+        let mut validator_apis = HashMap::new();
+        for node in &config.node_sockets {
+            let grpc_endpoint = format!("http://{}:{}", node.host, node.grpc_port);
+            // A bad inventory entry must not keep the remaining validators down.
+            match Endpoint::parse(&grpc_endpoint).and_then(F1r3flyApi::new) {
+                Ok(api) => {
+                    validator_apis.insert(grpc_endpoint, api);
+                }
+                Err(error) => {
+                    warn!(%grpc_endpoint, %error, "Cannot initialize validator gRPC client")
+                }
+            }
+        }
+        let readiness_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let queue_endpoints = config
+            .node_sockets
+            .iter()
+            .map(|node| (&node.host, node.http_port))
+            .filter(|(host, port)| {
+                **host != config.observer_host || *port != config.observer_http_port
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut queues = Vec::new();
+        for (host, port) in queue_endpoints {
+            // Queue probes are best effort. A bad queue must not hide the observer's verdict.
+            match Endpoint::parse(&format!("http://{host}:{port}")).and_then(NodeHttp::new) {
+                Ok(queue) => queues.push(queue),
+                Err(error) => warn!(%host, %port, %error, "Cannot initialize queue status client"),
+            }
+        }
+        let node_sockets = config.node_sockets.clone();
+        Ok(Self {
+            config,
+            node_sockets,
+            observer,
+            observer_grpc,
+            validator_apis,
+            queues,
+            status_client,
+            readiness_client,
+            deploy_cache: std::sync::Mutex::new(DeployStatusCache::default()),
+            deploy_flights: std::sync::Mutex::new(HashMap::new()),
+            alerts,
+            metrics,
+        })
     }
 
     async fn finalization_status(&self, id: &str) -> Result<DeployFinalizationStatus> {
-        let status = self.observer()?.deploy_finalization_status(id).await?
-            .with_context(|| format!(
-                "Observer {}:{} does not serve /api/deploy-finalization-status/{{id}} (HTTP 404); configure an observer that supports this endpoint",
-                self.config.observer_host, self.config.observer_http_port
-            ))?;
+        let status = self
+            .observer
+            .deploy_finalization_status(id)
+            .await?
+            .ok_or_else(|| self.missing_finalization_status())?;
         if status.state == "Pending" && status.latest_block_hash.is_none() {
             if let Some(rejection) = self.queue_rejection(id).await {
                 return Ok(rejection);
@@ -232,33 +446,30 @@ impl NodeCliService {
         Ok(status)
     }
 
+    fn missing_finalization_status(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Observer {}:{} does not serve /api/deploy-finalization-status/{{id}} (HTTP 404); configure an observer that supports this endpoint",
+            self.config.observer_host,
+            self.config.observer_http_port
+        )
+    }
+
     /// Queue-local verdicts are diagnostic only. An unavailable queue must
     /// neither mask the observer's status nor consume the entire polling deadline.
     async fn queue_rejection(&self, id: &str) -> Option<DeployFinalizationStatus> {
-        let mut endpoints = self
-            .config
-            .node_sockets
-            .iter()
-            .map(|node| (&node.host, node.http_port))
-            .filter(|(host, port)| {
-                **host != self.config.observer_host || *port != self.config.observer_http_port
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter();
+        let mut queues = self.queues.iter();
         let mut probes = tokio::task::JoinSet::new();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 while probes.len() < 4 {
-                    let Some((host, port)) = endpoints.next() else {
+                    let Some(queue) = queues.next().cloned() else {
                         break;
                     };
-                    let url = format!("http://{host}:{port}");
                     let id = id.to_owned();
                     probes.spawn(async move {
-                        let api = NodeHttp::new(Endpoint::parse(&url).ok()?).ok()?;
                         tokio::time::timeout(
                             Duration::from_secs(1),
-                            api.deploy_finalization_status(&id),
+                            queue.deploy_finalization_status(&id),
                         )
                         .await
                         .ok()?
@@ -285,7 +496,7 @@ impl NodeCliService {
             .as_ref()
             .context("Missing signing key")?
             .expose();
-        let node = match choose_random_node(&self.config.node_sockets).await {
+        let node = match choose_random_node(&self.readiness_client, &self.node_sockets).await {
             Ok(node) => node,
             Err(e) => {
                 self.alerts.notify(
@@ -297,12 +508,13 @@ impl NodeCliService {
         };
 
         let key = SigningKey::from_hex(private_key_hex)?;
-        let mut connection = ConnectionConfig::new(
-            Endpoint::parse(&format!("http://{}:{}", node.host, node.grpc_port))?,
-            Endpoint::parse(&format!("http://{}:{}", node.host, node.http_port))?,
-            key.clone(),
-        );
-        let status = read_node_status(&node.host, node.http_port).await?;
+        let endpoint = format!("http://{}:{}", node.host, node.grpc_port);
+        let api = self
+            .validator_apis
+            .get(&endpoint)
+            .with_context(|| format!("No validator gRPC client for {endpoint}"))?
+            .clone();
+        let status = read_node_status(&self.status_client, &node.host, node.http_port).await?;
         let decimals = status
             .native_token_decimals
             .context("Missing native token decimals")?;
@@ -318,19 +530,20 @@ impl NodeCliService {
                 .is_none_or(|pin| pin == &compatibility.shard_id),
             "Validator shard does not match FAUCET_SHARD_ID"
         );
-        connection.shard_id = Some(compatibility.shard_id.clone());
-        let api = F1r3flyConnectionManager::new(connection)?;
+        let public_key =
+            node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+        let from_address = node_cli::utils::CryptoUtils::generate_vault_address(&public_key)?;
         let rholang =
-            build_transfer_rholang(&api.get_address()?, to_address, &self.config.faucet_amount)?;
+            build_transfer_rholang(&from_address, to_address, &self.config.faucet_amount)?;
         let options = transfer_deploy_options(self.config.deploy_phlo_limit, status)?;
         let signed = api
-            .api()
+            .with_shard_id(compatibility.shard_id.clone())
             .prepare(&rholang, &options)
             .await?
             .sign(key.secret_key());
         Ok(serde_json::to_vec(&PreparedTransfer {
             signed: signed.to_bytes(),
-            endpoint: format!("http://{}:{}", node.host, node.grpc_port),
+            endpoint,
             compatibility: Some(compatibility),
         })?)
     }
@@ -344,13 +557,17 @@ impl NodeCliService {
         let compatibility = match &prepared.compatibility {
             Some(compatibility) => compatibility,
             None => {
-                // Older journals predate the identity snapshot. Their deploys
-                // were signed for the default shard; the configured observer,
-                // already trusted for reconciliation, supplies the chain identity.
-                let status =
-                    read_node_status(&self.config.observer_host, self.config.observer_http_port)
-                        .await
-                        .context("Invalid observer status for legacy claim recovery")?;
+                // Legacy journals lack a saved identity snapshot, and their deploys
+                // use the default shard. The observer supplies the identity for
+                // resubmission only. Releasing a reservation after a terminal
+                // verdict requires the saved snapshot or operator recovery.
+                let status = read_node_status(
+                    &self.status_client,
+                    &self.config.observer_host,
+                    self.config.observer_http_port,
+                )
+                .await
+                .context("Invalid observer status for legacy claim recovery")?;
                 legacy_identity = TransferCompatibility::from_status(&status)?;
                 anyhow::ensure!(
                     legacy_identity.shard_id == node_cli::deploy::DEFAULT_SHARD_ID,
@@ -360,13 +577,12 @@ impl NodeCliService {
             }
         };
         // The journal stores only a gRPC address. Its HTTP port must come from
-        // the current inventory, just like the ports for replacement validators.
+        // the startup inventory, just like the ports for replacement validators.
         let validators = self
-            .config
             .node_sockets
             .iter()
             .map(|node| (format!("http://{}:{}", node.host, node.grpc_port), node));
-        let original: Option<(String, &crate::utils::NodeSocket)> = validators
+        let original: Option<(String, &NodeSocket)> = validators
             .clone()
             .find(|(endpoint, _)| endpoint == &prepared.endpoint);
         let replacements = validators.filter(|(endpoint, _)| endpoint != &prepared.endpoint);
@@ -378,16 +594,19 @@ impl NodeCliService {
         for (endpoint, node) in original.into_iter().chain(replacements) {
             let checked_api = async {
                 anyhow::ensure!(
-                    !self.config.node_sockets.iter().any(|other| {
+                    !self.node_sockets.iter().any(|other| {
                         other.host == node.host
                             && other.grpc_port == node.grpc_port
                             && other.http_port != node.http_port
                     }),
                     "Conflicting HTTP ports configured for {endpoint}"
                 );
-                let status = read_node_status(&node.host, node.http_port).await?;
+                let status =
+                    read_node_status(&self.status_client, &node.host, node.http_port).await?;
                 compatibility.validate_validator(&status)?;
-                Ok::<_, anyhow::Error>(F1r3flyApi::new(Endpoint::parse(&endpoint)?)?)
+                self.validator_apis
+                    .get(&endpoint)
+                    .ok_or_else(|| anyhow::anyhow!("No validator gRPC client for {endpoint}"))
             }
             .await;
             let api = match checked_api {
@@ -450,24 +669,16 @@ impl NodeCliService {
 
     pub async fn get_balance(&self, address: &str) -> Result<String> {
         let rholang_query = build_balance_query(address)?;
-        let host = self
-            .config
-            .observer_grpc_host
-            .as_deref()
-            .unwrap_or(&self.config.observer_host);
-        let api = F1r3flyApi::new(Endpoint::parse(&format!(
-            "http://{host}:{}",
-            self.config.observer_grpc_port
-        ))?)?
-        .with_exploratory_retry_budget(Duration::from_secs(
-            self.config.exploratory_retry_budget_sec,
-        ));
-        match api.exploratory_deploy(&rholang_query, None, false).await {
+        match self
+            .observer_grpc
+            .exploratory_deploy(&rholang_query, None, false)
+            .await
+        {
             Ok(result) => Ok(result.value()?.as_amount()?.to_string()),
             Err(error) if grpc_balance_unavailable(&error) => {
                 warn!(%error, "Observer gRPC balance unavailable, reading finalized balance over HTTP");
                 let balance = self
-                    .observer()?
+                    .observer
                     .balance(address, None)
                     .await
                     .context("Observer HTTP balance fallback failed")?;
@@ -485,22 +696,116 @@ impl NodeCliService {
         }
     }
 
+    /// Return the deploy status, sharing one upstream lookup between
+    /// concurrent requests for the same ID and caching terminal verdicts.
     pub async fn get_deploy_info(&self, id: String) -> Result<DeployInfo> {
+        if let Some(cached) = self.cached_deploy_info(&id) {
+            return Ok(cached);
+        }
+        let flight = self.deploy_flight(&id);
+        let mut state = flight.lock().await;
+        if let Some(result) = state.as_ref() {
+            return shared_deploy_result(result);
+        }
+        // A lookup that finished while this task waited for the flight may
+        // have cached a terminal verdict.
+        if let Some(cached) = self.cached_deploy_info(&id) {
+            return Ok(cached);
+        }
+        let result = self.poll_deploy_info(&id).await;
+        *state = Some(match &result {
+            Ok((info, _)) => Ok(info.clone()),
+            Err(error) => Err(error.to_string()),
+        });
+        if let Ok((info, detail_known)) = &result {
+            if *detail_known && cacheable_terminal(&info.finalization) {
+                self.cache_deploy_info(&id, info.clone());
+            }
+        }
+        drop(state);
+        self.finish_deploy_flight(&id, &flight);
+        result.map(|(info, _)| info)
+    }
+
+    fn cached_deploy_info(&self, id: &str) -> Option<DeployInfo> {
+        self.deploy_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .get(id)
+            .cloned()
+    }
+
+    fn cache_deploy_info(&self, id: &str, info: DeployInfo) {
+        let mut cache = self
+            .deploy_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.entries.contains_key(id) {
+            return;
+        }
+        while cache.entries.len() >= DEPLOY_STATUS_CACHE_CAPACITY {
+            let Some(evicted) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evicted);
+        }
+        cache.order.push_back(id.to_owned());
+        cache.entries.insert(id.to_owned(), info);
+    }
+
+    fn deploy_flight(&self, id: &str) -> DeployFlight {
+        let mut flights = self
+            .deploy_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights.len() >= DEPLOY_FLIGHTS_CAPACITY {
+            // A cancelled leader leaves no waiter behind.
+            flights.retain(|_, flight| Arc::strong_count(flight) > 1);
+        }
+        if flights.len() >= DEPLOY_FLIGHTS_CAPACITY {
+            // Every flight has a waiter; run this lookup without sharing one.
+            return Arc::new(tokio::sync::Mutex::new(None));
+        }
+        flights
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    fn finish_deploy_flight(&self, id: &str, flight: &DeployFlight) {
+        let mut flights = self
+            .deploy_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(id);
+        }
+    }
+
+    /// Return the deploy status and whether the execution detail was confirmed.
+    async fn poll_deploy_info(&self, id: &str) -> Result<(DeployInfo, bool)> {
         let max_wait = self.config.deploy_max_wait_sec;
         let check_interval = self.config.deploy_check_interval_sec;
         let max_attempts = (max_wait / check_interval).max(1);
 
         let mut latest = None;
         for attempt in 0..max_attempts {
-            let api = self.observer()?;
-            let lib_status = self.finalization_status(&id).await?;
+            let lib_status = self.finalization_status(id).await?;
 
-            let (system_deploy_error, errored) = self.fetch_deploy_error(&id, &api).await;
+            let DeployDetail {
+                system_deploy_error,
+                errored,
+                known,
+            } = self.fetch_deploy_error(id).await;
 
             if errored || system_deploy_error.is_some() {
-                self.alert_deploy_error(&id, &lib_status.state, &system_deploy_error);
+                self.alert_deploy_error(id, &lib_status.state, &system_deploy_error);
             } else if lib_status.is_terminal() && lib_status.state != "Finalized" {
-                self.report_deploy_failure(&id, &lib_status);
+                self.report_deploy_failure(id, &lib_status);
             }
 
             let info = DeployInfo {
@@ -510,9 +815,9 @@ impl NodeCliService {
             };
 
             if info.finalization.is_terminal() {
-                return Ok(info);
+                return Ok((info, known));
             }
-            latest = Some(info);
+            latest = Some((info, known));
 
             if attempt + 1 < max_attempts {
                 tokio::time::sleep(std::time::Duration::from_secs(check_interval as u64)).await;
@@ -522,24 +827,268 @@ impl NodeCliService {
         latest.ok_or_else(|| anyhow::anyhow!("no deploy status returned"))
     }
 
-    fn observer(&self) -> Result<NodeHttp> {
-        Ok(NodeHttp::new(Endpoint::parse(&format!(
-            "http://{}:{}",
-            self.config.observer_host, self.config.observer_http_port
-        ))?)?)
+    /// Ask the observer to reconcile a saved deploy. `None` means the observer
+    /// does not serve the POST endpoint, so a signature-only lookup is the only
+    /// option it supports.
+    async fn reconciled_finalization_status(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
+        body: &serde_json::Value,
+    ) -> Result<Option<ReconciledFinalizationStatus>> {
+        let url = format!("{endpoint}/api/deploy-finalization-status");
+        let response = client
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("Observer reconciliation request to {url} failed"))?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            warn!(
+                "FAUCET: Observer {}:{} does not serve POST /api/deploy-finalization-status; using signature-only status",
+                self.config.observer_host, self.config.observer_http_port
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer reconciliation at {url} returned HTTP {}",
+            response.status()
+        );
+        response
+            .json()
+            .await
+            .context("Invalid observer reconciliation status")
+            .map(Some)
     }
 
-    /// Read `/api/deploy/{id}` and return its `(systemDeployError, errored)`.
-    /// A missing detail is not fatal: the finalization endpoint still answers.
-    async fn fetch_deploy_error(&self, id: &str, api: &NodeHttp) -> (Option<String>, bool) {
+    /// Fetch the register verdict through the same redirect-free client used
+    /// to verify the observer's identity.
+    async fn claim_register_status(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
+        id: &str,
+    ) -> Result<DeployFinalizationStatus> {
+        let url = format!("{endpoint}/api/deploy-finalization-status/{id}");
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Observer finalization request to {url} failed"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(self.missing_finalization_status());
+        }
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer finalization status at {url} returned HTTP {}",
+            response.status()
+        );
+        response
+            .json()
+            .await
+            .context("Invalid observer finalization status")
+    }
+
+    async fn verified_claim_chain(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &Endpoint,
+        deploy_shard: &str,
+        compatibility: Option<&TransferCompatibility>,
+    ) -> Result<ReconciliationChainStatus> {
+        let original = compatibility
+            .filter(|snapshot| !snapshot.network_id.trim().is_empty())
+            .context("Saved claim is missing its original network identity")?;
+        let url = format!("{endpoint}/api/status");
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Observer status request to {url} failed"))?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Observer status at {url} returned HTTP {}",
+            response.status()
+        );
+        let chain: ReconciliationChainStatus = response
+            .json()
+            .await
+            .context("Invalid observer status for claim reconciliation")?;
+        anyhow::ensure!(
+            chain.network_id == original.network_id,
+            "Observer network does not match the saved claim"
+        );
+        anyhow::ensure!(
+            chain.shard_id == original.shard_id && chain.shard_id == deploy_shard,
+            "Observer shard does not match the saved claim and deploy"
+        );
+        if let Some(expected) = &self.config.expected_shard_id {
+            anyhow::ensure!(
+                expected == &chain.shard_id,
+                "Observer shard does not match FAUCET_SHARD_ID"
+            );
+        }
+        Ok(chain)
+    }
+
+    /// A named basis is only evidence when the observer's own finalized tip is
+    /// at or above it and the deploy's validity window has provably closed.
+    /// Missing parameters, unlimited contestability and incomplete evidence all
+    /// fail closed.
+    fn basis_proves_expiry(
+        hash: Option<&str>,
+        height: Option<i64>,
+        deploy: &DeployData,
+        chain: &ReconciliationChainStatus,
+    ) -> bool {
+        let (Some(hash), Some(height)) = (hash, height) else {
+            return false;
+        };
+        if !is_block_hash(hash) || height < 0 {
+            return false;
+        }
+        let (Some(lifespan), Some(depth), Some(finalized)) = (
+            chain.deploy_lifespan,
+            chain.max_parent_depth,
+            chain
+                .last_finalized_block_number
+                .filter(|height| *height >= 0),
+        ) else {
+            return false;
+        };
+        let Some(bound) = expiry_bound(deploy.valid_after_block_number, lifespan, depth) else {
+            return false;
+        };
+        height <= finalized && height > bound
+    }
+
+    /// Reconcile a possibly submitted reservation with its saved signed deploy.
+    /// Terminal verdicts require an observer on the original network and shard.
+    async fn claim_status(
+        &self,
+        id: &str,
+        saved: &[u8],
+    ) -> Result<crate::services::claims::ClaimStatus> {
+        use crate::services::claims::ClaimStatus;
+
+        let prepared: PreparedTransfer = serde_json::from_slice(saved)?;
+        let deploy = node_cli::SignedDeploy::from_bytes(&prepared.signed)?;
+        anyhow::ensure!(
+            deploy.id() == id,
+            "Claim journal deploy ID does not match its signed bytes"
+        );
+        let (deploy_data, body) = observer_deploy(&prepared.signed)?;
+        let endpoint = self.observer.endpoint();
+        let client = &self.status_client;
+        let (status, basis_hash, basis_height) = match self
+            .reconciled_finalization_status(client, endpoint, &body)
+            .await?
+        {
+            Some(status) => status.into_parts(),
+            None => (
+                self.claim_register_status(client, endpoint, id).await?,
+                None,
+                None,
+            ),
+        };
+
+        if status.state == "Pending" && status.latest_block_hash.is_none() {
+            if let Some(rejection) = self.queue_rejection(id).await {
+                self.report_deploy_failure(id, &rejection);
+            }
+        }
+        if matches!(status.state.as_str(), "Finalized" | "Failed" | "Expired") {
+            let chain = self
+                .verified_claim_chain(
+                    client,
+                    endpoint,
+                    &deploy_data.shard_id,
+                    prepared.compatibility.as_ref(),
+                )
+                .await?;
+            // A register verdict has no basis. Either basis field on a
+            // reconciled expiry requires the full independent proof.
+            if status.state == "Expired"
+                && (basis_hash.is_some() || basis_height.is_some())
+                && !Self::basis_proves_expiry(
+                    basis_hash.as_deref(),
+                    basis_height,
+                    &deploy_data,
+                    &chain,
+                )
+            {
+                return Ok(ClaimStatus::Pending);
+            }
+        }
+        self.claim_status_from_finalization(id, status).await
+    }
+
+    async fn claim_status_from_finalization(
+        &self,
+        id: &str,
+        status: DeployFinalizationStatus,
+    ) -> Result<crate::services::claims::ClaimStatus> {
+        use crate::services::claims::ClaimStatus;
+        Ok(match status.state.as_str() {
+            "Finalized" => {
+                let block = status
+                    .latest_block_hash
+                    .as_ref()
+                    .filter(|hash| !hash.is_empty())
+                    .context("Missing finalized block hash")?;
+                let detail = self.fetch_deploy_error(id).await;
+                if detail.errored || detail.system_deploy_error.is_some() {
+                    self.alert_deploy_error(id, &status.state, &detail.system_deploy_error);
+                }
+                // A vault rejection does not change canonical finality. Keep the
+                // inclusion block so reconciliation still verifies the balance.
+                ClaimStatus::Finalized(block.clone())
+            }
+            "Failed" => ClaimStatus::Failed,
+            "Expired" => ClaimStatus::Expired,
+            // A queue-local rejection cannot establish the outcome at another validator.
+            // Nothing else reports it when the browser stops polling, so alert here
+            // and leave the reservation for the recovery procedure.
+            "Rejected" => {
+                self.report_deploy_failure(id, &status);
+                ClaimStatus::Pending
+            }
+            _ => ClaimStatus::Pending,
+        })
+    }
+
+    /// Read `/api/deploy/{id}` and return its `systemDeployError`, `errored`
+    /// flag and whether the detail was confirmed. A missing detail is not fatal
+    /// for the response, but it is not a confirmed success either, so `known`
+    /// stays false and the verdict is not cached.
+    async fn fetch_deploy_error(&self, id: &str) -> DeployDetail {
         // The client detail type omits `transfers`. A vault can reject a
         // transfer even when the Rholang deploy itself finalized without error.
-        match api.get_deploy(id).await {
-            Ok(Some(detail)) => deploy_failure(&detail),
-            Ok(None) => (None, false),
+        match self.observer.get_deploy(id).await {
+            Ok(Some(detail)) => {
+                let (system_deploy_error, errored) = deploy_failure(&detail);
+                DeployDetail {
+                    system_deploy_error,
+                    errored,
+                    known: true,
+                }
+            }
+            Ok(None) => DeployDetail {
+                system_deploy_error: None,
+                errored: false,
+                known: false,
+            },
             Err(e) => {
                 warn!("FAUCET: Failed to fetch deploy detail for {}: {}", id, e);
-                (None, false)
+                DeployDetail {
+                    system_deploy_error: None,
+                    errored: false,
+                    known: false,
+                }
             }
         }
     }
@@ -552,6 +1101,7 @@ impl NodeCliService {
             .unwrap_or_else(|| "Deploy execution errored".to_string());
 
         error!("FAUCET: Deploy {} failed: {}", id, reason);
+        self.metrics.record_deploy_failure();
         self.alerts.notify(
             AlertEvent::new(AlertKind::DeployFailed, reason)
                 .with_context("deploy_id", id)
@@ -576,6 +1126,11 @@ impl NodeCliService {
             "FAUCET: Deploy {} ended in state {}: {}",
             id, status.state, reason
         );
+        // A queue-local rejection can be observed while the same deploy is
+        // still pending elsewhere.
+        if matches!(status.state.as_str(), "Failed" | "Expired") {
+            self.metrics.record_deploy_failure();
+        }
         self.alerts.notify(
             AlertEvent::new(AlertKind::DeployFailed, reason)
                 .with_context("deploy_id", id)
@@ -650,7 +1205,7 @@ fn deploy_failure(detail: &serde_json::Value) -> (Option<String>, bool) {
 impl crate::services::claims::ClaimNode for NodeCliService {
     async fn balance(&self, address: &str, block: Option<&str>) -> Result<String> {
         if let Some(block) = block {
-            let observer = self.observer()?;
+            let observer = &self.observer;
             let inclusion = observer.balance(address, Some(block)).await?;
             anyhow::ensure!(
                 inclusion.block.hash == block && inclusion.address == address,
@@ -678,6 +1233,7 @@ impl crate::services::claims::ClaimNode for NodeCliService {
         self.submit_prepared(&prepared, &deploy)
             .await
             .inspect_err(|error| {
+                self.metrics.record_deploy_submission_failure();
                 if !matches!(
                     error.downcast_ref::<node_cli::Error>(),
                     Some(node_cli::Error::DeployAdmissionRefused { reason, .. })
@@ -691,36 +1247,8 @@ impl crate::services::claims::ClaimNode for NodeCliService {
             })?;
         Ok(())
     }
-    async fn status(&self, id: &str) -> Result<crate::services::claims::ClaimStatus> {
-        use crate::services::claims::ClaimStatus;
-        let status = self.finalization_status(id).await?;
-        Ok(match status.state.as_str() {
-            "Finalized" => {
-                let block = status
-                    .latest_block_hash
-                    .as_ref()
-                    .filter(|hash| !hash.is_empty())
-                    .context("Missing finalized block hash")?;
-                let (system_deploy_error, errored) =
-                    self.fetch_deploy_error(id, &self.observer()?).await;
-                if errored || system_deploy_error.is_some() {
-                    self.alert_deploy_error(id, &status.state, &system_deploy_error);
-                }
-                // A vault rejection does not change canonical finality. Keep the
-                // inclusion block so reconciliation still verifies the balance.
-                ClaimStatus::Finalized(block.clone())
-            }
-            "Failed" => ClaimStatus::Failed,
-            "Expired" => ClaimStatus::Expired,
-            // A queue-local rejection cannot establish the outcome at another validator.
-            // Nothing else reports it when the browser stops polling, so alert here
-            // and leave the reservation for the recovery procedure.
-            "Rejected" => {
-                self.report_deploy_failure(id, &status);
-                ClaimStatus::Pending
-            }
-            _ => ClaimStatus::Pending,
-        })
+    async fn status(&self, id: &str, saved: &[u8]) -> Result<crate::services::claims::ClaimStatus> {
+        self.claim_status(id, saved).await
     }
 }
 
@@ -757,6 +1285,17 @@ mod claim_tests {
     }
 
     #[test]
+    fn deploy_failure_alerts_increment_the_deploy_failure_metric() {
+        let mut config = AppConfig::from_env().unwrap();
+        config.alerts_enabled = false;
+        let metrics = Arc::new(Metrics::new());
+        let node = NodeCliService::new(config.clone(), AlertService::new(&config), metrics.clone())
+            .unwrap();
+        node.alert_deploy_error("deploy1", "Failed", &Some("out of phlo".into()));
+        assert_eq!(metrics.snapshot().deploy_failures_total, 1);
+    }
+
+    #[test]
     fn new_transfers_use_the_validator_price_and_the_lower_limit() {
         let price = "340282366920938463463374607431768211457";
         for (advertised_cap, expected_limit) in [
@@ -785,6 +1324,17 @@ mod claim_tests {
                 .unwrap_err();
             assert!(error.to_string().contains("nonpositive maxPhloLimit"));
         }
+    }
+
+    #[test]
+    fn expiry_bound_matches_the_node_contestability_rule() {
+        // validAfter(10) + lifespan(30) + maxParentDepth(10) + 256.
+        assert_eq!(expiry_bound(10, 30, 10), Some(306));
+        assert_eq!(expiry_bound(-1, 30, 10), Some(295));
+        assert_eq!(expiry_bound(10, 30, i64::from(i32::MAX)), None);
+        assert_eq!(expiry_bound(10, -1, 10), None);
+        assert_eq!(expiry_bound(10, 30, -1), None);
+        assert_eq!(expiry_bound(i64::MAX, 1, 1), Some(i64::MAX));
     }
 
     fn prepared_transfer(endpoint: String) -> PreparedTransfer {
@@ -934,11 +1484,95 @@ mod claim_tests {
         }
     }
 
+    fn test_service(config: AppConfig) -> NodeCliService {
+        let alerts = AlertService::new(&config);
+        NodeCliService::new(config, alerts, Arc::new(Metrics::new())).unwrap()
+    }
+
     fn submission_service(nodes: &[&TestValidator]) -> NodeCliService {
+        test_service(submission_config(nodes))
+    }
+
+    fn submission_config(nodes: &[&TestValidator]) -> AppConfig {
         let mut config = AppConfig::from_env().unwrap();
         config.node_sockets = nodes.iter().map(|node| node.socket.clone()).collect();
         config.alerts_enabled = false;
-        NodeCliService::new(config.clone(), AlertService::new(&config))
+        config
+    }
+
+    fn observer_service(port: u16) -> NodeCliService {
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = port;
+        config.alerts_enabled = false;
+        test_service(config)
+    }
+
+    fn chain_status(
+        deploy_lifespan: Option<i64>,
+        max_parent_depth: Option<i64>,
+        last_finalized_block_number: Option<i64>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "networkId": "test-chain",
+            "shardId": "root",
+            "deployLifespan": deploy_lifespan,
+            "maxParentDepth": max_parent_depth,
+            "lastFinalizedBlockNumber": last_finalized_block_number
+        })
+    }
+
+    fn finalization(
+        state: &str,
+        rejection_count: u32,
+        latest_block_hash: Option<&str>,
+        basis: Option<(&str, i64)>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "state": state,
+            "rejection_count": rejection_count,
+            "latest_block_hash": latest_block_hash,
+            "basis_block_hash": basis.map(|(hash, _)| hash),
+            "basis_block_height": basis.map(|(_, height)| height)
+        })
+    }
+
+    async fn reconciliation_observer(
+        reply: Arc<Mutex<serde_json::Value>>,
+        chain: Arc<Mutex<serde_json::Value>>,
+        captured: Arc<Mutex<Option<serde_json::Value>>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/api/deploy-finalization-status",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let reply = reply.clone();
+                    let captured = captured.clone();
+                    async move {
+                        *captured.lock().unwrap() = Some(body);
+                        Json(reply.lock().unwrap().clone())
+                    }
+                }),
+            )
+            .route(
+                "/api/status",
+                get(move || {
+                    let chain = chain.clone();
+                    async move { Json(chain.lock().unwrap().clone()) }
+                }),
+            );
+        serve(app).await
+    }
+
+    async fn claim_status(
+        node: &NodeCliService,
+        prepared: &PreparedTransfer,
+    ) -> anyhow::Result<ClaimStatus> {
+        let saved = serde_json::to_vec(prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        ClaimNode::status(node, &id, &saved).await
     }
 
     #[tokio::test]
@@ -973,6 +1607,33 @@ mod claim_tests {
     }
 
     #[tokio::test]
+    async fn prepared_transfer_signs_from_the_configured_vault_address() {
+        let validator = TestValidator::start(validator_status(), Ok(String::new())).await;
+        let mut config = submission_config(&[&validator]);
+        config.private_key = Some(crate::config::Secret::new("01".repeat(32)));
+        let node = test_service(config);
+
+        let key = SigningKey::from_hex(&"01".repeat(32)).unwrap();
+        let public = node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+        let from_address = node_cli::utils::CryptoUtils::generate_vault_address(&public).unwrap();
+        let to_address = "1111222222222222222222222222222222222222";
+
+        let payload = node.prepare_transfer(to_address).await.unwrap();
+        let prepared: PreparedTransfer = serde_json::from_slice(&payload).unwrap();
+        let signed = node_cli::SignedDeploy::from_bytes(&prepared.signed).unwrap();
+        let bytes = signed.to_bytes();
+        for address in [from_address.as_str(), to_address] {
+            assert!(
+                bytes
+                    .windows(address.len())
+                    .any(|window| window == address.as_bytes()),
+                "deploy term does not carry {address}"
+            );
+        }
+        assert!(validator.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn matching_original_validator_is_preferred_over_configured_replacements() {
         let mut prepared = prepared_transfer(String::new());
         let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
@@ -1000,9 +1661,10 @@ mod claim_tests {
         let original = TestValidator::start(status, Ok(id.clone())).await;
         let replacement = TestValidator::start(validator_status(), Ok(id.clone())).await;
         prepared.endpoint = original.endpoint();
-        let mut node = submission_service(&[&original, &replacement]);
-        node.config.observer_host = replacement.socket.host.clone();
-        node.config.observer_http_port = replacement.socket.http_port;
+        let mut config = submission_config(&[&original, &replacement]);
+        config.observer_host = replacement.socket.host.clone();
+        config.observer_http_port = replacement.socket.http_port;
+        let node = test_service(config);
 
         for saved in [
             serde_json::to_vec(&prepared).unwrap(),
@@ -1094,6 +1756,7 @@ mod claim_tests {
             error.downcast_ref::<node_cli::Error>(),
             Some(node_cli::Error::Grpc { .. })
         ));
+        assert_eq!(node.metrics.snapshot().deploy_submission_failures_total, 1);
 
         let node = submission_service(&[&replacement]);
         let error = ClaimNode::submit(&node, &saved).await.unwrap_err();
@@ -1104,6 +1767,7 @@ mod claim_tests {
                 ..
             })
         ));
+        assert_eq!(node.metrics.snapshot().deploy_submission_failures_total, 1);
         assert_eq!(
             *original.submitted.lock().unwrap(),
             vec![prepared.signed.clone()]
@@ -1112,6 +1776,283 @@ mod claim_tests {
             *replacement.submitted.lock().unwrap(),
             vec![prepared.signed.clone(), prepared.signed]
         );
+    }
+
+    #[tokio::test]
+    async fn deploy_requests_reuse_observer_and_queue_connections_across_polls() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        async fn pending_node(
+            peers: Arc<Mutex<Vec<SocketAddr>>>,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let app = Router::new().fallback(
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, uri: axum::http::Uri| {
+                    peers.lock().unwrap().push(peer);
+                    async move {
+                        if uri.path().starts_with("/api/deploy-finalization-status/") {
+                            Json(serde_json::json!({"state": "Pending", "rejection_count": 0}))
+                        } else {
+                            Json(serde_json::json!({"errored": false}))
+                        }
+                    }
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap()
+            });
+            (port, task)
+        }
+
+        let observer_peers = Arc::new(Mutex::new(Vec::new()));
+        let queue_peers = Arc::new(Mutex::new(Vec::new()));
+        let (observer_port, observer) = pending_node(observer_peers.clone()).await;
+        let (queue_port, queue) = pending_node(queue_peers.clone()).await;
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = observer_port;
+        config.node_sockets = vec![crate::utils::NodeSocket {
+            host: "127.0.0.1".into(),
+            grpc_port: queue_port,
+            http_port: queue_port,
+        }];
+        config.deploy_check_interval_sec = 1;
+        config.deploy_max_wait_sec = 2;
+        config.alerts_enabled = false;
+        config.private_key = Some(crate::config::Secret::new("01".repeat(32)));
+        let root = std::env::temp_dir().join(format!("faucet-poll-{}", uuid::Uuid::new_v4()));
+        config.claims_directory = root.clone();
+        let application = crate::Application::build(config).await.unwrap();
+        let (port, faucet) = serve(application.router().clone()).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/deploy/{}", "ab".repeat(64));
+        // A 1 s check interval and a 2 s budget make each request poll twice.
+        // Every poll reads finalization and detail from the observer and probes
+        // the one configured queue: two requests make 8 observer reads and 4
+        // queue probes.
+        for _ in 0..2 {
+            let body: serde_json::Value = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(body["status"], "Deploying");
+        }
+        for (peers, requests) in [(observer_peers, 8), (queue_peers, 4)] {
+            let peers = peers.lock().unwrap();
+            assert_eq!(peers.len(), requests);
+            assert!(peers.iter().all(|peer| peer == &peers[0]), "{peers:?}");
+        }
+        faucet.abort();
+        observer.abort();
+        queue.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn counting_observer(
+        state: &str,
+        requests: Arc<Mutex<usize>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let finalization = serde_json::json!({
+            "state": state,
+            "rejection_count": 0,
+            "latest_block_hash": "ab".repeat(32),
+        });
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let requests = requests.clone();
+            let finalization = finalization.clone();
+            async move {
+                *requests.lock().unwrap() += 1;
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(finalization)
+                } else {
+                    Json(serde_json::json!({"errored": false}))
+                }
+            }
+        });
+        serve(app).await
+    }
+
+    fn deploy_status_config(port: u16) -> AppConfig {
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = port;
+        config.node_sockets = Vec::new();
+        config.deploy_check_interval_sec = 1;
+        config.deploy_max_wait_sec = 2;
+        config.alerts_enabled = false;
+        config
+    }
+
+    #[tokio::test]
+    async fn concurrent_deploy_lookups_share_one_upstream_poll() {
+        let requests = Arc::new(Mutex::new(0usize));
+        let (port, observer) = counting_observer("Pending", requests.clone()).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        let (first, second) = tokio::join!(
+            node.get_deploy_info(id.clone()),
+            node.get_deploy_info(id.clone())
+        );
+        assert_eq!(first.unwrap().finalization.state, "Pending");
+        assert_eq!(second.unwrap().finalization.state, "Pending");
+        // Two polls, each reading finalization and detail, for both callers.
+        assert_eq!(*requests.lock().unwrap(), 4);
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_deploy_status_is_cached_across_requests() {
+        let requests = Arc::new(Mutex::new(0usize));
+        let (port, observer) = counting_observer("Finalized", requests.clone()).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        assert_eq!(
+            node.get_deploy_info(id.clone())
+                .await
+                .unwrap()
+                .finalization
+                .state,
+            "Finalized"
+        );
+        assert_eq!(
+            node.get_deploy_info(id).await.unwrap().finalization.state,
+            "Finalized"
+        );
+        // The first call reads finalization and detail once; the second is cached.
+        assert_eq!(*requests.lock().unwrap(), 2);
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_is_not_cached_as_a_terminal_verdict() {
+        let observer_state = Arc::new(Mutex::new(serde_json::json!({
+            "state": "Pending",
+            "rejection_count": 0,
+        })));
+        let state = observer_state.clone();
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let state = state.clone();
+            async move {
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(state.lock().unwrap().clone())
+                } else {
+                    Json(serde_json::json!({"errored": false}))
+                }
+            }
+        });
+        let (observer_port, observer_task) = serve(observer).await;
+        let queue = Router::new().fallback(|| async {
+            Json(serde_json::json!({
+                "state": "Rejected",
+                "rejection_count": 1,
+                "detail": "Term failed validation",
+            }))
+        });
+        let (queue_port, queue_task) = serve(queue).await;
+        let mut config = deploy_status_config(observer_port);
+        config.node_sockets = vec![crate::utils::NodeSocket {
+            host: "127.0.0.1".into(),
+            grpc_port: queue_port,
+            http_port: queue_port,
+        }];
+        let node = test_service(config);
+        let id = "ab".repeat(64);
+
+        let first = node.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(first.finalization.state, "Rejected");
+
+        *observer_state.lock().unwrap() = serde_json::json!({
+            "state": "Finalized",
+            "rejection_count": 0,
+            "latest_block_hash": "cd".repeat(32),
+        });
+        let second = node.get_deploy_info(id).await.unwrap();
+        assert_eq!(second.finalization.state, "Finalized");
+        observer_task.abort();
+        queue_task.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_detail_failure_does_not_cache_finalized_success() {
+        use axum::response::IntoResponse;
+
+        let detail_requests = Arc::new(Mutex::new(0usize));
+        let counter = detail_requests.clone();
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let counter = counter.clone();
+            async move {
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    Json(serde_json::json!({
+                        "state": "Finalized",
+                        "rejection_count": 0,
+                        "latest_block_hash": "cd".repeat(32),
+                    }))
+                    .into_response()
+                } else {
+                    let mut count = counter.lock().unwrap();
+                    *count += 1;
+                    if *count == 1 {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "detail unavailable",
+                        )
+                            .into_response()
+                    } else {
+                        Json(serde_json::json!({"errored": true})).into_response()
+                    }
+                }
+            }
+        });
+        let (port, observer_task) = serve(observer).await;
+        let node = test_service(deploy_status_config(port));
+        let id = "ab".repeat(64);
+
+        let first = node.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(first.finalization.state, "Finalized");
+        assert!(!first.errored);
+
+        let second = node.get_deploy_info(id).await.unwrap();
+        assert_eq!(second.finalization.state, "Finalized");
+        assert!(second.errored);
+        observer_task.abort();
+    }
+
+    #[test]
+    fn deploy_flight_map_is_bounded() {
+        let node = test_service(deploy_status_config(1));
+        let held: Vec<DeployFlight> = {
+            let mut flights = node.deploy_flights.lock().unwrap();
+            (0..DEPLOY_FLIGHTS_CAPACITY)
+                .map(|index| {
+                    let flight = Arc::new(tokio::sync::Mutex::new(None));
+                    flights.insert(format!("held-{index}"), flight.clone());
+                    flight
+                })
+                .collect()
+        };
+
+        let overflow = node.deploy_flight("overflow");
+        assert_eq!(Arc::strong_count(&overflow), 1);
+        let flights = node.deploy_flights.lock().unwrap();
+        assert_eq!(flights.len(), DEPLOY_FLIGHTS_CAPACITY);
+        assert!(!flights.contains_key("overflow"));
+        drop(flights);
+        drop(held);
     }
 
     #[tokio::test]
@@ -1157,10 +2098,14 @@ mod claim_tests {
         config.mattermost_webhook_url = Some(crate::config::Secret::new(format!(
             "http://127.0.0.1:{port}/alerts"
         )));
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let id = "a".repeat(64);
+        let node = test_service(config);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(matches!(
-            ClaimNode::status(&node, &id).await.unwrap(),
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
             ClaimStatus::Pending
         ));
         let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
@@ -1172,6 +2117,7 @@ mod claim_tests {
         assert!(text.contains(&id), "{text}");
         let info = node.get_deploy_info(id).await.unwrap();
         assert_eq!(info.finalization.state, "Rejected");
+        assert_eq!(node.metrics.snapshot().deploy_failures_total, 0);
         assert_eq!(
             info.finalization.detail.as_deref(),
             Some("Term failed validation")
@@ -1193,14 +2139,15 @@ mod claim_tests {
             .metadata_mut()
             .insert("retry-after", "7".parse().unwrap());
         let queue = TestValidator::start_with_grpc(validator_status(), Err(refusal)).await;
-        let mut node = submission_service(&[&queue]);
+        let mut config = submission_config(&[&queue]);
         let (observer_port, observer) = serve(Router::new().route(
             "/api/deploy-finalization-status/{id}",
             get(|| async { Json(serde_json::json!({"state":"Pending", "rejection_count":0})) }),
         ))
         .await;
-        node.config.observer_host = "127.0.0.1".into();
-        node.config.observer_http_port = observer_port;
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = observer_port;
+        let node = test_service(config);
         let prepared = prepared_transfer(queue.endpoint());
         let signed = serde_json::to_vec(&prepared).unwrap();
         let id = ClaimNode::deploy_id(&node, &signed).unwrap();
@@ -1216,8 +2163,8 @@ mod claim_tests {
         .unwrap();
         std::fs::write(&path, &legacy).unwrap();
         let (port, faucet) = serve(crate::api::create_router(crate::AppState {
-            config: node.config,
-            alerts: node.alerts,
+            config: Arc::new(node.config.clone()),
+            node: Arc::new(node),
             claims: Arc::new(claims),
             start_time: std::time::Instant::now(),
         }))
@@ -1348,9 +2295,10 @@ mod claim_tests {
         let retired = TestValidator::start(validator_status(), Ok(id.clone())).await;
         prepared.endpoint = retired.endpoint();
         let replacement = TestValidator::start(validator_status(), Ok(id)).await;
-        let mut node = submission_service(&[&replacement]);
-        node.config.observer_host = "127.0.0.1".into();
-        node.config.observer_http_port = replacement.socket.http_port;
+        let mut config = submission_config(&[&replacement]);
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = replacement.socket.http_port;
+        let node = test_service(config);
         ClaimNode::submit(&node, &legacy_transfer(&prepared))
             .await
             .unwrap();
@@ -1367,9 +2315,10 @@ mod claim_tests {
         let original = TestValidator::start(validator_status(), Ok("unused".into())).await;
         let replacement = TestValidator::start(validator_status(), Ok("unused".into())).await;
         let prepared = prepared_transfer(original.endpoint());
-        let mut node = submission_service(&[&original, &replacement]);
-        node.config.observer_host = observer.socket.host.clone();
-        node.config.observer_http_port = observer.socket.http_port;
+        let mut config = submission_config(&[&original, &replacement]);
+        config.observer_host = observer.socket.host.clone();
+        config.observer_http_port = observer.socket.http_port;
+        let node = test_service(config);
         let saved = legacy_transfer(&prepared);
         let error = ClaimNode::submit(&node, &saved).await.unwrap_err();
         assert!(error
@@ -1427,12 +2376,17 @@ mod claim_tests {
         ))
         .await;
         original.socket.http_port = port;
-        let mut node = submission_service(&[&original, &replacement]);
+        let node = submission_service(&[&original, &replacement]);
         ClaimNode::submit(&node, &saved).await.unwrap();
 
+        // The inventory is fixed when the service starts, so the ambiguous
+        // entry needs its own service. Appending it keeps the original first
+        // in the lookup.
+        let mut ambiguous = submission_config(&[&original, &replacement]);
         let mut conflicting = original.socket.clone();
         conflicting.http_port = replacement.socket.http_port;
-        node.config.node_sockets.insert(0, conflicting);
+        ambiguous.node_sockets.push(conflicting);
+        let node = test_service(ambiguous);
         ClaimNode::submit(&node, &saved).await.unwrap();
         assert!(original.submitted.lock().unwrap().is_empty());
         assert_eq!(
@@ -1440,6 +2394,30 @@ mod claim_tests {
             vec![prepared.signed.clone(), prepared.signed]
         );
         redirect.abort();
+    }
+
+    #[tokio::test]
+    async fn inventory_changes_after_startup_are_ignored() {
+        let mut prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let original = TestValidator::start(validator_status(), Ok(id)).await;
+        prepared.endpoint = original.endpoint();
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let mut node = test_service(submission_config(&[&original]));
+
+        // A conflicting entry added after startup would reject the only
+        // validator if the inventory were read at call time.
+        let mut conflicting = original.socket.clone();
+        conflicting.http_port = 1;
+        node.config.node_sockets.push(conflicting);
+
+        ClaimNode::submit(&node, &saved).await.unwrap();
+        assert_eq!(
+            *original.submitted.lock().unwrap(),
+            vec![prepared.signed.clone()]
+        );
     }
 
     #[tokio::test]
@@ -1454,14 +2432,15 @@ mod claim_tests {
         let replacement = TestValidator::start(status, Ok(id.clone())).await;
         prepared.endpoint = original.endpoint();
         let saved = serde_json::to_vec(&prepared).unwrap();
-        let mut node = submission_service(&[&original, &replacement]);
+        let mut config = submission_config(&[&original, &replacement]);
         let (port, observer) = serve(Router::new().route(
             "/api/deploy-finalization-status/{id}",
             get(|| async { Json(serde_json::json!({"state": "Pending", "rejection_count": 0})) }),
         ))
         .await;
-        node.config.observer_host = "127.0.0.1".into();
-        node.config.observer_http_port = port;
+        config.observer_host = "127.0.0.1".into();
+        config.observer_http_port = port;
+        let node = test_service(config);
 
         let root = std::env::temp_dir().join(format!("faucet-claims-{}", uuid::Uuid::new_v4()));
         let store = crate::services::claims::ClaimStore::open(&root, "A")
@@ -1555,6 +2534,7 @@ mod claim_tests {
     async fn reconciliation_alerts_on_vault_rejection_without_deploy_polling() {
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
             .route("/api/deploy-finalization-status/{id}", get(|| async {
                 Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
             }))
@@ -1581,10 +2561,14 @@ mod claim_tests {
         config.mattermost_webhook_url = Some(crate::config::Secret::new(format!(
             "http://127.0.0.1:{port}/alerts"
         )));
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let id = "a".repeat(128);
+        let node = test_service(config);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(
-            matches!(ClaimNode::status(&node, &id).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
+            matches!(ClaimNode::status(&node, &id, &saved).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
         );
         let payload = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
@@ -1594,14 +2578,17 @@ mod claim_tests {
         assert!(text.contains("Deploy failed"));
         assert!(text.contains("Insufficient funds"));
         assert!(text.contains(&id));
+        assert_eq!(node.metrics.snapshot().deploy_failures_total, 1);
         server.abort();
     }
 
     #[tokio::test]
     async fn missing_deploy_detail_does_not_override_finalized_status() {
-        let app = Router::new().route("/api/deploy-finalization-status/{id}", get(|| async {
-            Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
-        }));
+        let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
+            .route("/api/deploy-finalization-status/{id}", get(|| async {
+                Json(serde_json::json!({"state": "Finalized", "rejection_count": 0, "latest_block_hash": "abcd"}))
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1609,9 +2596,14 @@ mod claim_tests {
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
         config.alerts_enabled = false;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = test_service(config);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(
-            matches!(ClaimNode::status(&node, &"a".repeat(128)).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
+            matches!(ClaimNode::status(&node, &id, &saved).await.unwrap(), ClaimStatus::Finalized(block) if block == "abcd")
         );
         server.abort();
     }
@@ -1630,7 +2622,7 @@ mod claim_tests {
         config.observer_http_port = port;
         config.observer_grpc_host = Some("127.0.0.1".into());
         config.observer_grpc_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = test_service(config);
         assert_eq!(
             node.get_balance("1111222222222222222222222222222222222222")
                 .await
@@ -1670,7 +2662,7 @@ mod claim_tests {
             // The HTTP listener is bound only to 127.0.0.1.
             config.observer_grpc_host = Some("127.0.0.2".into());
             config.observer_grpc_port = port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+            let node = test_service(config);
             assert_eq!(node.get_balance(ADDRESS).await.ok().as_deref(), expected);
             assert_eq!(
                 ClaimNode::balance(&node, ADDRESS, None)
@@ -1713,7 +2705,7 @@ mod claim_tests {
             config.observer_grpc_host = None;
             config.observer_http_port = http_port;
             config.observer_grpc_port = grpc_port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+            let node = test_service(config);
             let result = node.get_balance(address).await;
             if fallback {
                 assert_eq!(result.unwrap(), "7");
@@ -1752,7 +2744,7 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = test_service(config);
         let address = "1111222222222222222222222222222222222222";
         assert!(ClaimNode::balance(&node, address, Some("abcd"))
             .await
@@ -1779,8 +2771,13 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-        let error = ClaimNode::status(&node, "abcd").await.err().unwrap();
+        let node = test_service(config);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let error = ClaimNode::status(&node, &id, &saved).await.err().unwrap();
         assert!(error.to_string().contains("HTTP 404"));
         assert!(error
             .to_string()
@@ -1794,7 +2791,7 @@ mod claim_tests {
         let app = Router::new().route(
             "/api/deploy-finalization-status/{id}",
             get(|Path(id): Path<String>| async move {
-                assert_eq!(id.len(), 64);
+                assert!(!id.is_empty());
                 assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
                 Json(serde_json::json!({"state": "Pending", "rejection_count": 0, "latest_block_hash": null}))
             }),
@@ -1805,9 +2802,14 @@ mod claim_tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = port;
-        let node = NodeCliService::new(config.clone(), AlertService::new(&config));
+        let node = test_service(config);
+        let prepared = prepared_transfer(String::new());
+        let saved = serde_json::to_vec(&prepared).unwrap();
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
         assert!(matches!(
-            ClaimNode::status(&node, &"a".repeat(64)).await.unwrap(),
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
             ClaimStatus::Pending
         ));
         server.abort();
@@ -1832,9 +2834,482 @@ mod claim_tests {
             let mut config = AppConfig::from_env().unwrap();
             config.observer_host = "127.0.0.1".into();
             config.observer_http_port = port;
-            let node = NodeCliService::new(config.clone(), AlertService::new(&config));
-            assert!(ClaimNode::status(&node, &"a".repeat(64)).await.is_err());
+            let node = test_service(config);
+            let prepared = prepared_transfer(String::new());
+            let saved = serde_json::to_vec(&prepared).unwrap();
+            let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+                .unwrap()
+                .id();
+            assert!(ClaimNode::status(&node, &id, &saved).await.is_err());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_posts_the_exact_saved_deploy_and_keeps_pending() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured.clone()).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        let body = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(body["data"]["term"], "Nil");
+        assert_eq!(body["data"]["phloPrice"], "1");
+        assert_eq!(body["data"]["phloLimit"], 50_000);
+        assert_eq!(body["data"]["validAfterBlockNumber"], 10);
+        assert_eq!(body["data"]["shardId"], "root");
+        assert_eq!(
+            body["data"]["expiration_timestamp"],
+            serde_json::Value::Null
+        );
+        assert_eq!(body["signature"], id);
+        assert_eq!(body["sigAlgorithm"], "secp256k1");
+        let deployer = body["deployer"].as_str().unwrap();
+        assert_eq!(deployer.len(), 130);
+        assert!(deployer.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        // The observer decodes and verifies these fields; the round trip must
+        // keep the original signature and every signed value.
+        let request: f1r3fly_models::rust::deploy_request::DeployRequest =
+            serde_json::from_value(body.clone()).unwrap();
+        let signed = request.to_signed().unwrap();
+        assert_eq!(
+            signed
+                .sig
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            id
+        );
+        assert_eq!(signed.data.term, "Nil");
+        assert_eq!(signed.data.phlo_limit, 50_000);
+        assert_eq!(signed.data.valid_after_block_number, 10);
+        assert_eq!(signed.data.shard_id, "root");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_forwards_signed_parameters_exactly() {
+        use f1r3fly_crypto::rust::private_key::PrivateKey;
+        use f1r3fly_crypto::rust::signatures::secp256k1::Secp256k1;
+        use f1r3fly_crypto::rust::signatures::signed::Signed;
+        use f1r3fly_models::rust::deploy_parameters::{DeployParameter, RholangValue};
+        use prost::Message as _;
+
+        let parameters = vec![
+            DeployParameter {
+                name: "input".into(),
+                value: RholangValue::List(vec![RholangValue::Int(-42), RholangValue::Nil]),
+            },
+            DeployParameter {
+                name: "label".into(),
+                value: RholangValue::String("faucet".into()),
+            },
+        ];
+        let signed = Signed::create(
+            DeployData {
+                term: "Nil".into(),
+                time_stamp: 1,
+                phlo_price: 1.into(),
+                phlo_limit: 50_000,
+                valid_after_block_number: 10,
+                shard_id: node_cli::deploy::DEFAULT_SHARD_ID.into(),
+                expiration_timestamp: None,
+                parameters: parameters.clone(),
+            },
+            Box::new(Secp256k1),
+            PrivateKey::from_bytes(&[1; 32]),
+        )
+        .unwrap();
+        let proto = DeployData::to_proto(signed);
+        let prepared = PreparedTransfer {
+            signed: proto.encode_to_vec(),
+            endpoint: String::new(),
+            compatibility: Some(
+                TransferCompatibility::from_status(
+                    &serde_json::from_value(validator_status()).unwrap(),
+                )
+                .unwrap(),
+            ),
+        };
+
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured.clone()).await;
+        let node = observer_service(port);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        let body = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            body["data"]["parameters"],
+            serde_json::to_value(&parameters).unwrap()
+        );
+        let request: f1r3fly_models::rust::deploy_request::DeployRequest =
+            serde_json::from_value(body).unwrap();
+        assert_eq!(request.to_signed().unwrap().data.parameters, parameters);
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn observer_lag_and_delayed_inclusion_stay_pending_until_finalized() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+
+        // A resolved floor below the expiry bound does not prove anything:
+        // delayed inclusion is still possible.
+        let basis_hash = "ab".repeat(32);
+        *reply.lock().unwrap() = finalization("Pending", 0, None, Some((&basis_hash, 306)));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // Missing history leaves the basis unresolved.
+        *reply.lock().unwrap() = finalization("Pending", 0, None, None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // A delayed inclusion answers Finalized and keeps the inclusion block.
+        let block = "cd".repeat(32);
+        *reply.lock().unwrap() = finalization("Finalized", 0, Some(&block), None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Finalized(hash) if hash == block
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn expiry_boundary_and_evidence_are_verified() {
+        let reply = Arc::new(Mutex::new(finalization("Expired", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) =
+            reconciliation_observer(reply.clone(), chain.clone(), captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let hash = "ab".repeat(32);
+
+        // validAfter(10) + lifespan(30) + maxParentDepth(10) + 256 = 306.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 306)));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // A basis ahead of this observer's own finalized tip is not canonical
+        // evidence yet.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 307)));
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(306));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // bound + 1 with a finalized basis releases the reservation.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(307));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+
+        // Unlimited contestability never proves expiry.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(i64::from(i32::MAX)), Some(400));
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        // Missing chain parameters keep the reservation until they are known.
+        for chain_status in [
+            chain_status(None, Some(10), Some(400)),
+            chain_status(Some(30), None, Some(400)),
+            chain_status(Some(30), Some(10), None),
+            chain_status(Some(30), Some(10), Some(-1)),
+        ] {
+            *chain.lock().unwrap() = chain_status;
+            assert!(matches!(
+                claim_status(&node, &prepared).await.unwrap(),
+                ClaimStatus::Pending
+            ));
+        }
+
+        // An incomplete or malformed basis is unresolved, not proof.
+        *chain.lock().unwrap() = chain_status(Some(30), Some(10), Some(400));
+        for basis in [
+            serde_json::json!({"basis_block_hash": hash, "basis_block_height": null}),
+            serde_json::json!({"basis_block_hash": null, "basis_block_height": 307}),
+            serde_json::json!({"basis_block_hash": "abcd", "basis_block_height": 307}),
+        ] {
+            *reply.lock().unwrap() = finalization("Expired", 0, None, None);
+            reply
+                .lock()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .extend(basis.as_object().unwrap().clone());
+            assert!(matches!(
+                claim_status(&node, &prepared).await.unwrap(),
+                ClaimStatus::Pending
+            ));
+        }
+
+        // The observer must not reconcile a deploy for another network or shard.
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&hash, 307)));
+        for (field, value, expected) in [
+            ("networkId", "another-chain", "network"),
+            ("shardId", "another-shard", "shard"),
+        ] {
+            let mut foreign = chain_status(Some(30), Some(10), Some(400));
+            foreign[field] = serde_json::json!(value);
+            *chain.lock().unwrap() = foreign;
+            let error = claim_status(&node, &prepared).await.err().unwrap();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn register_expired_without_display_fields_is_terminal() {
+        let reply = Arc::new(Mutex::new(finalization("Expired", 0, None, None)));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+
+        // A basis-less Expired is the node's write-once terminal register
+        // verdict. Its display fields may be empty when the recorded inclusion
+        // block is no longer DAG-visible, so they are not proof conditions.
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+
+        // The display fields do not change the terminal verdict.
+        *reply.lock().unwrap() = finalization("Expired", 1, None, None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        let block = "ef".repeat(32);
+        *reply.lock().unwrap() = finalization("Expired", 0, Some(&block), None);
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn observers_without_reconciliation_keep_the_register_lookup() {
+        let chain = Arc::new(Mutex::new(validator_status()));
+        let app = Router::new()
+            .route(
+                "/api/status",
+                get({
+                    let chain = chain.clone();
+                    move || {
+                        let status = chain.lock().unwrap().clone();
+                        async move { Json(status) }
+                    }
+                }),
+            )
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async {
+                    Json(serde_json::json!({"state": "Expired", "rejection_count": 0}))
+                }),
+            );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+
+        chain.lock().unwrap()["networkId"] = "another-chain".into();
+        let error = claim_status(&node, &prepared)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(error.to_string().contains("Observer network"), "{error:#}");
+
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let saved = legacy_transfer(&prepared);
+        let error = ClaimNode::status(&node, &id, &saved)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(
+            error.to_string().contains("original network identity"),
+            "{error:#}"
+        );
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_405_falls_back_to_the_register_lookup() {
+        let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
+            .route(
+                "/api/deploy-finalization-status",
+                get(|| async { Json(serde_json::json!({"state": "Pending"})) }),
+            )
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async {
+                    Json(serde_json::json!({"state": "Expired", "rejection_count": 0}))
+                }),
+            );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        assert!(matches!(
+            claim_status(&node, &prepared).await.unwrap(),
+            ClaimStatus::Expired
+        ));
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn signature_only_claim_status_rejects_redirects() {
+        let app = Router::new()
+            .route("/api/status", get(|| async { Json(validator_status()) }))
+            .route(
+                "/api/deploy-finalization-status/{id}",
+                get(|| async { axum::response::Redirect::temporary("/other-status") }),
+            )
+            .route(
+                "/other-status",
+                get(|| async { Json(serde_json::json!({"state":"Expired","rejection_count":0})) }),
+            );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared)
+            .await
+            .err()
+            .expect("expected reconciliation error");
+        assert!(error.to_string().contains("HTTP 307"), "{error:#}");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_server_error_keeps_the_reservation() {
+        let app = Router::new().route(
+            "/api/deploy-finalization-status",
+            post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let (port, observer) = serve(app).await;
+        let node = observer_service(port);
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared).await.err().unwrap();
+        assert!(error.to_string().contains("HTTP 500"), "{error:#}");
+        observer.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_journal_rejects_terminal_verdicts_without_original_network_identity() {
+        let reply = Arc::new(Mutex::new(finalization("Pending", 0, None, None)));
+        let mut foreign_network = chain_status(Some(30), Some(10), Some(400));
+        foreign_network["networkId"] = "another-chain".into();
+        let chain = Arc::new(Mutex::new(foreign_network));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply.clone(), chain, captured).await;
+        let mut node = observer_service(port);
+        node.config.expected_shard_id = Some("root".into());
+        let prepared = prepared_transfer(String::new());
+        let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
+            .unwrap()
+            .id();
+        let saved = legacy_transfer(&prepared);
+
+        // An unresolved observation can still keep the legacy claim pending.
+        assert!(matches!(
+            ClaimNode::status(&node, &id, &saved).await.unwrap(),
+            ClaimStatus::Pending
+        ));
+
+        let basis_hash = "ab".repeat(32);
+        let inclusion = "ef".repeat(32);
+        for (state, block, basis) in [
+            ("Expired", None, Some((basis_hash.as_str(), 307))),
+            ("Expired", None, None),
+            ("Failed", None, None),
+            ("Finalized", Some(inclusion.as_str()), None),
+        ] {
+            *reply.lock().unwrap() = finalization(state, 0, block, basis);
+            let error = ClaimNode::status(&node, &id, &saved)
+                .await
+                .err()
+                .expect("expected reconciliation error");
+            assert!(
+                error.to_string().contains("original network identity"),
+                "{state}: {error:#}"
+            );
+        }
+
+        *reply.lock().unwrap() = finalization("Expired", 0, None, Some((&basis_hash, 307)));
+        let root = std::env::temp_dir().join(format!("faucet-claims-{}", uuid::Uuid::new_v4()));
+        let claims = crate::services::claims::ClaimStore::open(&root, "A")
+            .await
+            .unwrap();
+        let path = root.join("41").join("recipient.json");
+        let journal =
+            serde_json::to_vec(&serde_json::json!({"amount":"10", "deploy_id":id, "signed":saved}))
+                .unwrap();
+        std::fs::write(&path, &journal).unwrap();
+        let amount = num_bigint::BigUint::from(10_u8);
+        assert!(matches!(
+            claims.claim(&node, "recipient", &amount, &amount).await,
+            Err(crate::services::claims::ClaimError::Unavailable(error))
+                if error.to_string().contains("original network identity")
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), journal);
+        observer.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn faucet_shard_pin_rejects_foreign_reconciled_expiry() {
+        let basis_hash = "ab".repeat(32);
+        let reply = Arc::new(Mutex::new(finalization(
+            "Expired",
+            0,
+            None,
+            Some((&basis_hash, 307)),
+        )));
+        let chain = Arc::new(Mutex::new(chain_status(Some(30), Some(10), Some(400))));
+        let captured = Arc::new(Mutex::new(None));
+        let (port, observer) = reconciliation_observer(reply, chain, captured).await;
+        let mut node = observer_service(port);
+        node.config.expected_shard_id = Some("another-shard".into());
+        let prepared = prepared_transfer(String::new());
+        let error = claim_status(&node, &prepared).await.err().unwrap();
+        assert!(error.to_string().contains("FAUCET_SHARD_ID"), "{error:#}");
+        observer.abort();
     }
 }

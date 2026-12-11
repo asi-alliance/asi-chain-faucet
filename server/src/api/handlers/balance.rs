@@ -1,6 +1,5 @@
 use crate::{
     api::models::{ApiResult, BalanceResponse, ErrorResponse},
-    services::node_cli::NodeCliService,
     AppState,
 };
 use axum::{
@@ -9,13 +8,13 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use node_cli::vault::validate_address;
-use tracing::{error, info};
+use tracing::{debug, error};
 
 pub async fn balance_handler(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> ApiResult<BalanceResponse> {
-    info!("FAUCET: Balance request received for address: {}", address);
+    debug!("FAUCET: Balance request received for address: {}", address);
 
     validate_address(&address).map_err(|e| {
         (
@@ -25,10 +24,9 @@ pub async fn balance_handler(
             .into_response()
     })?;
 
-    let node_cli_service = NodeCliService::new(state.config.clone(), state.alerts.clone());
-    match node_cli_service.get_balance(&address).await {
+    match state.node.get_balance(&address).await {
         Ok(balance) => {
-            info!(
+            debug!(
                 "FAUCET: Balance retrieval successful for {}: {}",
                 address, balance
             );
