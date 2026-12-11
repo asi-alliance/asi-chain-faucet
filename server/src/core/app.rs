@@ -16,7 +16,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: AppConfig,
+    pub config: Arc<AppConfig>,
     pub start_time: Instant,
     pub node: Arc<NodeCliService>,
     pub claims: Arc<ClaimStore>,
@@ -48,7 +48,7 @@ impl Application {
         );
 
         let state = AppState {
-            config: config.clone(),
+            config: Arc::new(config.clone()),
             start_time: Instant::now(),
             node: Arc::new(NodeCliService::new(
                 config.clone(),

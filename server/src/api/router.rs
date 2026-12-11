@@ -15,8 +15,8 @@ use axum::{
 use std::time::Duration;
 use tower_http::cors::Any;
 use tower_http::{
-    compression::CompressionLayer, cors::CorsLayer, limit::RequestBodyLimitLayer,
-    timeout::TimeoutLayer,
+    compression::predicate::SizeAbove, compression::CompressionLayer, cors::CorsLayer,
+    limit::RequestBodyLimitLayer, timeout::TimeoutLayer,
 };
 
 async fn preflight() -> impl IntoResponse {
@@ -66,6 +66,6 @@ pub fn create_router(state: AppState) -> Router {
         .layer(cors)
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(RequestIdLayer::new())
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)))
         .with_state(state)
 }

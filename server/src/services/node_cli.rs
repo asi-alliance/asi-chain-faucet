@@ -6,10 +6,7 @@ use anyhow::{Context, Result};
 use f1r3fly_models::rust::casper::protocol::casper_message::DeployData;
 use node_cli::f1r3fly_api::{DeployFinalizationStatus, NodeStatus};
 use node_cli::vault::build_transfer_rholang;
-use node_cli::{
-    ConnectionConfig, DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi,
-    F1r3flyConnectionManager, NodeHttp, SigningKey,
-};
+use node_cli::{DeployAdmissionReason, DeployOptions, Endpoint, F1r3flyApi, NodeHttp, SigningKey};
 use prost::Message as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +17,10 @@ pub struct NodeCliService {
     /// The validator inventory captured when the service starts.
     node_sockets: Vec<NodeSocket>,
     observer: NodeHttp,
+    /// Read-only gRPC client for balance queries; shares one channel.
+    observer_grpc: F1r3flyApi,
+    /// One gRPC client per distinct validator endpoint; clones share channels.
+    validator_apis: std::collections::HashMap<String, F1r3flyApi>,
     queues: Vec<NodeHttp>,
     status_client: reqwest::Client,
     readiness_client: reqwest::Client,
@@ -327,6 +328,28 @@ impl NodeCliService {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let observer = NodeHttp::new(endpoint)?;
+        let observer_grpc_host = config
+            .observer_grpc_host
+            .as_deref()
+            .unwrap_or(&config.observer_host);
+        let observer_grpc = F1r3flyApi::new(Endpoint::parse(&format!(
+            "http://{observer_grpc_host}:{}",
+            config.observer_grpc_port
+        ))?)?
+        .with_exploratory_retry_budget(Duration::from_secs(config.exploratory_retry_budget_sec));
+        let mut validator_apis = std::collections::HashMap::new();
+        for node in &config.node_sockets {
+            let grpc_endpoint = format!("http://{}:{}", node.host, node.grpc_port);
+            // A bad inventory entry must not keep the remaining validators down.
+            match Endpoint::parse(&grpc_endpoint).and_then(F1r3flyApi::new) {
+                Ok(api) => {
+                    validator_apis.insert(grpc_endpoint, api);
+                }
+                Err(error) => {
+                    warn!(%grpc_endpoint, %error, "Cannot initialize validator gRPC client")
+                }
+            }
+        }
         let readiness_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
@@ -351,6 +374,8 @@ impl NodeCliService {
             config,
             node_sockets,
             observer,
+            observer_grpc,
+            validator_apis,
             queues,
             status_client,
             readiness_client,
@@ -435,11 +460,12 @@ impl NodeCliService {
         };
 
         let key = SigningKey::from_hex(private_key_hex)?;
-        let mut connection = ConnectionConfig::new(
-            Endpoint::parse(&format!("http://{}:{}", node.host, node.grpc_port))?,
-            Endpoint::parse(&format!("http://{}:{}", node.host, node.http_port))?,
-            key.clone(),
-        );
+        let endpoint = format!("http://{}:{}", node.host, node.grpc_port);
+        let api = self
+            .validator_apis
+            .get(&endpoint)
+            .with_context(|| format!("No validator gRPC client for {endpoint}"))?
+            .clone();
         let status = read_node_status(&self.status_client, &node.host, node.http_port).await?;
         let decimals = status
             .native_token_decimals
@@ -456,19 +482,20 @@ impl NodeCliService {
                 .is_none_or(|pin| pin == &compatibility.shard_id),
             "Validator shard does not match FAUCET_SHARD_ID"
         );
-        connection.shard_id = Some(compatibility.shard_id.clone());
-        let api = F1r3flyConnectionManager::new(connection)?;
+        let public_key =
+            node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+        let from_address = node_cli::utils::CryptoUtils::generate_vault_address(&public_key)?;
         let rholang =
-            build_transfer_rholang(&api.get_address()?, to_address, &self.config.faucet_amount)?;
+            build_transfer_rholang(&from_address, to_address, &self.config.faucet_amount)?;
         let options = transfer_deploy_options(self.config.deploy_phlo_limit, status)?;
         let signed = api
-            .api()
+            .with_shard_id(compatibility.shard_id.clone())
             .prepare(&rholang, &options)
             .await?
             .sign(key.secret_key());
         Ok(serde_json::to_vec(&PreparedTransfer {
             signed: signed.to_bytes(),
-            endpoint: format!("http://{}:{}", node.host, node.grpc_port),
+            endpoint,
             compatibility: Some(compatibility),
         })?)
     }
@@ -529,7 +556,9 @@ impl NodeCliService {
                 let status =
                     read_node_status(&self.status_client, &node.host, node.http_port).await?;
                 compatibility.validate_validator(&status)?;
-                Ok::<_, anyhow::Error>(F1r3flyApi::new(Endpoint::parse(&endpoint)?)?)
+                self.validator_apis
+                    .get(&endpoint)
+                    .ok_or_else(|| anyhow::anyhow!("No validator gRPC client for {endpoint}"))
             }
             .await;
             let api = match checked_api {
@@ -592,19 +621,11 @@ impl NodeCliService {
 
     pub async fn get_balance(&self, address: &str) -> Result<String> {
         let rholang_query = build_balance_query(address)?;
-        let host = self
-            .config
-            .observer_grpc_host
-            .as_deref()
-            .unwrap_or(&self.config.observer_host);
-        let api = F1r3flyApi::new(Endpoint::parse(&format!(
-            "http://{host}:{}",
-            self.config.observer_grpc_port
-        ))?)?
-        .with_exploratory_retry_budget(Duration::from_secs(
-            self.config.exploratory_retry_budget_sec,
-        ));
-        match api.exploratory_deploy(&rholang_query, None, false).await {
+        match self
+            .observer_grpc
+            .exploratory_deploy(&rholang_query, None, false)
+            .await
+        {
             Ok(result) => Ok(result.value()?.as_amount()?.to_string()),
             Err(error) if grpc_balance_unavailable(&error) => {
                 warn!(%error, "Observer gRPC balance unavailable, reading finalized balance over HTTP");
@@ -1426,6 +1447,33 @@ mod claim_tests {
     }
 
     #[tokio::test]
+    async fn prepared_transfer_signs_from_the_configured_vault_address() {
+        let validator = TestValidator::start(validator_status(), Ok(String::new())).await;
+        let mut config = submission_config(&[&validator]);
+        config.private_key = Some(crate::config::Secret::new("01".repeat(32)));
+        let node = test_service(config);
+
+        let key = SigningKey::from_hex(&"01".repeat(32)).unwrap();
+        let public = node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+        let from_address = node_cli::utils::CryptoUtils::generate_vault_address(&public).unwrap();
+        let to_address = "1111222222222222222222222222222222222222";
+
+        let payload = node.prepare_transfer(to_address).await.unwrap();
+        let prepared: PreparedTransfer = serde_json::from_slice(&payload).unwrap();
+        let signed = node_cli::SignedDeploy::from_bytes(&prepared.signed).unwrap();
+        let bytes = signed.to_bytes();
+        for address in [from_address.as_str(), to_address] {
+            assert!(
+                bytes
+                    .windows(address.len())
+                    .any(|window| window == address.as_bytes()),
+                "deploy term does not carry {address}"
+            );
+        }
+        assert!(validator.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn matching_original_validator_is_preferred_over_configured_replacements() {
         let mut prepared = prepared_transfer(String::new());
         let id = node_cli::SignedDeploy::from_bytes(&prepared.signed)
@@ -1761,7 +1809,7 @@ mod claim_tests {
         .unwrap();
         std::fs::write(&path, &legacy).unwrap();
         let (port, faucet) = serve(crate::api::create_router(crate::AppState {
-            config: node.config.clone(),
+            config: Arc::new(node.config.clone()),
             node: Arc::new(node),
             claims: Arc::new(claims),
             start_time: std::time::Instant::now(),

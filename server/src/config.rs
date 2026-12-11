@@ -224,7 +224,7 @@ impl AppConfig {
             self.private_key.is_some(),
             "PRIVATE_KEY environment variable is required"
         );
-        self.validate_observer_endpoint()?;
+        self.validate_observer_endpoints()?;
         validate_faucet_amounts(&self.faucet_amount, &self.faucet_max_balance)?;
         anyhow::ensure!(
             self.deploy_check_interval_sec > 0 && self.deploy_phlo_limit > 0,
@@ -241,24 +241,48 @@ impl AppConfig {
         format!("{}:{}", self.server_host, self.server_port)
     }
 
-    /// The observer endpoint is built once at startup, so an invalid value
+    /// The observer endpoints are built once at startup, so an invalid value
     /// must fail here with a configuration error instead of surfacing as a
     /// generic build failure or as per-request errors.
-    fn validate_observer_endpoint(&self) -> anyhow::Result<()> {
-        let url = format!("http://{}:{}", self.observer_host, self.observer_http_port);
-        let endpoint = node_cli::Endpoint::parse(&url).map_err(|error| {
-            anyhow::anyhow!(
-                "OBSERVER_HOST={:?} and OBSERVER_HTTP_PORT={} do not form a valid node endpoint: {error}",
-                self.observer_host,
-                self.observer_http_port
-            )
-        })?;
-        anyhow::ensure!(
-            !endpoint.has_path(),
-            "OBSERVER_HOST must be a bare hostname or IP address without a scheme, path or port"
-        );
-        Ok(())
+    fn validate_observer_endpoints(&self) -> anyhow::Result<()> {
+        validate_node_endpoint(
+            "OBSERVER_HOST",
+            &self.observer_host,
+            "OBSERVER_HTTP_PORT",
+            self.observer_http_port,
+        )?;
+        let (host_name, grpc_host) = match &self.observer_grpc_host {
+            Some(host) => ("OBSERVER_GRPC_HOST", host.as_str()),
+            None => ("OBSERVER_HOST", self.observer_host.as_str()),
+        };
+        validate_node_endpoint(
+            host_name,
+            grpc_host,
+            "OBSERVER_GRPC_PORT",
+            self.observer_grpc_port,
+        )
     }
+}
+
+/// An observer endpoint is `http://{host}:{port}` with a bare host and no
+/// path; the service builds it once, so reject a malformed value at startup.
+fn validate_node_endpoint(
+    host_name: &str,
+    host: &str,
+    port_name: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    let url = format!("http://{host}:{port}");
+    let endpoint = node_cli::Endpoint::parse(&url).map_err(|error| {
+        anyhow::anyhow!(
+            "{host_name}={host:?} and {port_name}={port} do not form a valid node endpoint: {error}"
+        )
+    })?;
+    anyhow::ensure!(
+        !endpoint.has_path(),
+        "{host_name} must be a bare hostname or IP address without a scheme, path or port"
+    );
+    Ok(())
 }
 
 // Both environment amounts use ASI tokens. Convert exactly once at startup;
@@ -428,6 +452,13 @@ mod endpoint_tests {
             config.observer_host = host.into();
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains(expected), "{host:?}: {error}");
+        }
+
+        config.observer_host = "127.0.0.1".into();
+        for bad in ["http://observer.example.com", "observer.example.com/grpc"] {
+            config.observer_grpc_host = Some(bad.into());
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("OBSERVER_GRPC_HOST"), "{bad:?}: {error}");
         }
     }
 }
