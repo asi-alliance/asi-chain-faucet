@@ -446,17 +446,12 @@ For production deployments, it's recommended to restrict allowed origins to your
 
 ## Rate Limiting
 
-The backend limits concurrent transfer processing to 16 claims per process.
-Production deployments can apply request-rate limits at the infrastructure level.
+[Transfer rate limits](#post-transfer) apply independently per client IP and
+per recipient. The backend also has 16 claim-processing slots per process.
 
-- Reverse proxy (nginx, Caddy)
-- API gateway
-- Load balancer
-
-Recommended limits:
-- General requests: 100 requests/minute per IP
-- Transfer requests: 10 requests/hour per IP
-- Balance queries: 60 requests/minute per IP
+An edge or reverse proxy can apply its own request budgets. See
+[Transfer rate limits and proxy configuration](CONFIGURATION.md#transfer-rate-limits)
+for the settings used by the backend.
 
 ---
 
