@@ -2186,7 +2186,22 @@ mod claim_tests {
         assert_eq!(body["deploy_id"], id);
         assert_eq!(body["cause"], "storage");
         assert_eq!(body["error"], "deploy_queue_full");
-        assert_eq!(std::fs::read(path).unwrap(), legacy);
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("retry_at")
+            .is_some());
+        assert!(persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("reserved_at")
+            .is_some());
+        assert_eq!(
+            persisted,
+            serde_json::from_slice::<serde_json::Value>(&legacy).unwrap()
+        );
         faucet.abort();
         observer.abort();
         std::fs::remove_dir_all(root).unwrap();
@@ -2459,7 +2474,27 @@ mod claim_tests {
             store.claim(&node, "recipient", &amount, &amount).await,
             Err(crate::services::claims::ClaimError::Submission { deploy_id, .. }) if deploy_id == id
         ));
-        assert_eq!(std::fs::read(path).unwrap(), journal);
+        assert!(matches!(
+            store.claim(&node, "recipient", &amount, &amount).await,
+            Err(crate::services::claims::ClaimError::RetryDeferred { deploy_id, .. })
+                if deploy_id == id
+        ));
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("retry_at")
+            .is_some());
+        assert!(persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("reserved_at")
+            .is_some());
+        assert_eq!(
+            persisted,
+            serde_json::from_slice::<serde_json::Value>(&journal).unwrap()
+        );
         assert!(original.submitted.lock().unwrap().is_empty());
         assert!(replacement.submitted.lock().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();

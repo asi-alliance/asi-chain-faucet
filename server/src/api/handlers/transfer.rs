@@ -80,6 +80,23 @@ impl IntoResponse for ClaimError {
                 }
                 .into_response();
             }
+            ClaimError::RetryDeferred {
+                deploy_id,
+                retry_after,
+            } => {
+                let seconds = retry_after
+                    .as_secs()
+                    .saturating_add(u64::from(retry_after.subsec_nanos() > 0));
+                return SubmissionError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "deploy_submission_unknown",
+                    details: "The saved claim is pending. Retry after the indicated wait.".into(),
+                    cause: None,
+                    retry_after: Some(Duration::from_secs(seconds)),
+                    deploy_id,
+                }
+                .into_response();
+            }
             ClaimError::Submission {
                 deploy_id,
                 error,
@@ -331,6 +348,19 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], "deploy_queue_full");
         assert_eq!(headers[header::RETRY_AFTER], "7");
+    }
+
+    #[tokio::test]
+    async fn pending_retry_returns_the_original_id_and_rounded_wait() {
+        let (status, headers, body) = render(ClaimError::RetryDeferred {
+            deploy_id: "saved-deploy".into(),
+            retry_after: Duration::from_millis(1500),
+        })
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(body["error"], "deploy_submission_unknown");
+        assert_eq!(body["deploy_id"], "saved-deploy");
     }
 
     #[tokio::test]
