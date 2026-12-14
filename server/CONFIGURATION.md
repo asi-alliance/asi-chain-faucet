@@ -789,13 +789,54 @@ cargo run
 For API documentation, see [API.md](API.md).  
 For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
+## Transfer rate limits
+
+Each Faucet process admits one `POST /transfer` every 15 seconds per client IP
+and one every 30 seconds per valid recipient address. The IP limit applies
+before the request body is parsed. The recipient limit applies before any
+claim storage or node operation. Both are independent of the balance ceiling.
+
+A limited request returns HTTP 429 with `Retry-After` in whole seconds.
+GET endpoints and CORS preflights remain available during that wait.
+Expired entries are reclaimed as requests arrive. Each limit keeps up to
+16,384 active keys, and new keys wait for space when a table reaches capacity.
+These limits are local to the process and start empty on restart. The signed
+deploy and its retry deadline remain in the durable claim journal.
+
+### Client IP behind a reverse proxy
+
+Direct connections use the socket peer IP. IPv4-mapped IPv6 addresses use the
+same limit as their IPv4 address.
+
+When a private reverse proxy serves the Faucet, configure both settings
+using the source address visible to the Faucet listener and the number of
+addresses appended by the trusted ingress chain. Keep direct access to the
+listener restricted to the configured peers.
+
+| Setting | Default | Description |
+|---|---|---|
+| `FAUCET_TRUSTED_PROXY_IPS` | Empty | Comma-separated exact socket peer IPs allowed to supply `X-Forwarded-For`. |
+| `FAUCET_X_FORWARDED_FOR_HOPS` | `1` | Position of the client IP counting from the right of a single `X-Forwarded-For` header. |
+
+For a single reverse proxy, set the proxy to overwrite `X-Forwarded-For` with
+the actual client IP and use one hop. For an ingress where a CDN appends the
+client IP, a load balancer appends the CDN peer and the final proxy forwards
+the header unchanged, use two hops.
+
+Only headers from the configured socket peers are considered. A trusted
+peer with no forwarding header uses its socket IP. If the header is present
+but duplicated, too short, or malformed in the trusted suffix, transfer
+requests return HTTP 400. Confirm that the public route preserves the expected
+suffix before enabling proxy trust.
+
 ## Durable claim reservations (issue #44)
 
 The ceiling is a strict **pre-claim eligibility threshold**, not a maximum
 post-distribution balance. `/config` reports `eligibility_policy` as
 `strict_pre_claim_threshold`; the UI displays the threshold. All monetary
 values and journal amounts remain exact uint256 atomic-unit decimal strings.
-Rate limiting is a separate infrastructure policy.
+See [Transfer rate limits](#transfer-rate-limits) for request admission before
+claim reconciliation.
 
 `FAUCET_CLAIMS_DIR` defaults to `.faucet-claims`. It must be a persistent local
 filesystem with file locking, atomic rename and fsync support. Compose mounts

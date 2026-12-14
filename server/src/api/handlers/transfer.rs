@@ -1,5 +1,8 @@
 use crate::{
-    api::models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+    api::{
+        middleware::transfer_limits::{extend_retry_after, TransferAdmission},
+        models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+    },
     services::{
         claims::ClaimError,
         node_cli::{temporary_admission_refusal, NotSubmitted, QueueCause},
@@ -10,16 +13,30 @@ use axum::{
     extract::State,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
-    Json as RequestJson,
+    Extension, Json as RequestJson,
 };
 use node_cli::vault::validate_address;
 use std::time::Duration;
 
+// Four Base58 prefix characters plus at most 50 for the 36-byte hash
+// and checksum. Bound the decode work and the stored recipient keys.
+const MAX_VAULT_ADDRESS_LEN: usize = 54;
+
 #[axum::debug_handler]
 pub async fn transfer_handler(
     State(state): State<AppState>,
+    Extension(admission): Extension<TransferAdmission>,
     RequestJson(request): RequestJson<TransferRequest>,
 ) -> ApiResult<TransferResponse> {
+    if request.to_address.len() > MAX_VAULT_ADDRESS_LEN {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::validation_error(
+                "Vault address is too long.",
+            )),
+        )
+            .into_response());
+    }
     validate_address(&request.to_address).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -27,6 +44,7 @@ pub async fn transfer_handler(
         )
             .into_response()
     })?;
+    let retry_at = admission.check_recipient(&request.to_address)?;
     let deploy_id = state
         .claims
         .claim(
@@ -36,7 +54,11 @@ pub async fn transfer_handler(
             &state.config.faucet_max_balance,
         )
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|error| {
+            let mut response = error.into_response();
+            extend_retry_after(&mut response, retry_at);
+            response
+        })?;
     Ok(Json(TransferResponse {
         deploy_id: Some(deploy_id),
     }))
