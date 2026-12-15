@@ -1,6 +1,9 @@
 use crate::{
-    api::handlers::{balance_handler, deploy_info_handler, transfer_handler},
+    api::handlers::{
+        balance::BalanceReads, balance_handler, deploy_info_handler, transfer_handler,
+    },
     api::middleware::{
+        balance_limits::{limit_balance_ip, BalanceRateLimit},
         request_id::RequestIdLayer,
         transfer_limits::{limit_transfer_ip, TransferRateLimits},
     },
@@ -14,7 +17,7 @@ use axum::{
     middleware::from_fn_with_state,
     response::IntoResponse,
     routing::{get, post},
-    Router,
+    Extension, Router,
 };
 use std::{sync::Arc, time::Duration};
 use tower_http::cors::Any;
@@ -56,6 +59,14 @@ pub fn create_router(state: AppState) -> Router {
             limit_transfer_ip,
         ))
         .options(preflight);
+    let balance = get(balance_handler)
+        .head(balance_handler)
+        .route_layer(Extension(Arc::new(BalanceReads::default())))
+        .route_layer(from_fn_with_state(
+            (state.config.clone(), Arc::new(BalanceRateLimit::new())),
+            limit_balance_ip,
+        ))
+        .options(preflight);
     let api_routes = Router::new()
         .route("/config", get(monetary_config).options(preflight))
         .route(
@@ -67,19 +78,84 @@ pub fn create_router(state: AppState) -> Router {
                     Duration::from_secs(7),
                 )),
         )
-        .route(
-            "/balance/{address}",
-            get(balance_handler).options(preflight),
-        )
+        .route("/balance/{address}", balance)
         .layer(body_limit)
         .route("/transfer", transfer);
 
-    // Balance and transfer operations use bounded node-client requests. An
-    // outer deadline would cut off exploratory retries or cancel submission
-    // before the handler can return the original signed ID on an unknown outcome.
+    // Transfer uses bounded node-client requests. An outer deadline could
+    // cancel submission before an unknown outcome can return the signed ID.
     api_routes
         .layer(cors)
         .layer(RequestIdLayer::new())
         .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::AppConfig,
+        services::{
+            alerts::AlertService, claims::ClaimStore, metrics::Metrics, node_cli::NodeCliService,
+        },
+    };
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use std::{net::SocketAddr, time::Instant};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn balance_cooldown_covers_get_and_head_without_charging_options() {
+        let mut config = AppConfig::from_env().unwrap();
+        config.observer_host = "127.0.0.1".into();
+        config.observer_grpc_host = None;
+        config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
+        config.forwarded_for_hops = std::num::NonZeroU8::new(1).unwrap();
+        let node = NodeCliService::new(
+            config.clone(),
+            AlertService::new(&config),
+            Arc::new(Metrics::new()),
+        )
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("faucet-balance-limits-{}", uuid::Uuid::new_v4()));
+        let claims = ClaimStore::open(&dir, "balance-test").await.unwrap();
+        let router = create_router(AppState {
+            config: Arc::new(config),
+            node: Arc::new(node),
+            claims: Arc::new(claims),
+            start_time: Instant::now(),
+        });
+        let request = |method, path: &str, ip| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("x-forwarded-for", ip)
+                    .extension(ConnectInfo::<SocketAddr>("127.0.0.1:8080".parse().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let ip = "198.51.100.1";
+        let response = request(Method::OPTIONS, "/balance/invalid", ip)
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let response = request(Method::GET, "/balance/invalid", ip).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = request(Method::HEAD, "/balance/another-invalid", ip)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let response = request(Method::GET, "/balance/invalid", "198.51.100.2")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = request(Method::GET, "/config", ip).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(router);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
 }

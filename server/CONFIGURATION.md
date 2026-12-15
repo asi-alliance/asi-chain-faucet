@@ -798,13 +798,27 @@ address validation and before any claim storage or node operation. Both are
 independent of the balance ceiling.
 
 A limited request returns HTTP 429 with `Retry-After` in whole seconds.
-GET endpoints and CORS preflights remain available during that wait.
+Read endpoints use separate admission from transfers. CORS preflights remain available during the cooldown.
 Expired entries are reclaimed as requests arrive. Each limit keeps up to
 16,384 active keys, and new keys wait for space when a table reaches capacity.
 These limits are local to the process and start empty on restart. The signed
 deploy and its retry deadline remain in the durable claim journal.
 
-### Client IP behind a reverse proxy
+## Public balance read limits
+
+Each Faucet process admits one `GET` or `HEAD /balance/{address}` request per
+client IP every 60 seconds. This limit uses the same trusted-proxy settings as
+transfers and has its own cooldown state. Responses that hit the cooldown
+include HTTP 429 and `Retry-After`.
+
+The process keeps a bounded 60-second cache of successful public balances and
+shares in-flight lookups of the same address. It limits independent observer
+reads and reports temporary unavailability with HTTP 503 and `Retry-After`.
+Public reads have a three-second budget and skip capacity retries. An explicit
+`Unimplemented` gRPC response can fall back to HTTP within that budget.
+Transfer eligibility continues to use fresh reads with the claim policy below.
+
+## Client IP behind a reverse proxy
 
 Direct connections use the socket peer IP. IPv4-mapped IPv6 addresses use the
 same limit as their IPv4 address.
@@ -830,8 +844,8 @@ value with one hop configured. [Proxy count and address selection](https://devel
 
 Only headers from the configured socket peers are considered. A trusted
 peer with no forwarding header uses its socket IP. If the header is present
-but duplicated, too short, or malformed in the trusted suffix, transfer
-requests return HTTP 400. Confirm that the public route preserves the expected
+but duplicated, too short, or malformed in the trusted suffix, transfer and
+public balance requests return HTTP 400. Confirm that the public route preserves the expected
 suffix before enabling proxy trust.
 
 ## Durable claim reservations (issue #44)
@@ -1026,12 +1040,12 @@ the signature-only lookup, so a never-observed deploy on an older observer stays
 reserved until the observer is upgraded or an operator follows the recovery
 procedure. Other reconciliation errors also keep the reservation.
 Inability to verify finalized balances keeps the reservation.
-Initial balance reads use the exploratory API with its configured capacity retry
-budget. A transport failure, unavailable service, deadline or unimplemented RPC
-triggers one HTTP read at the latest finalized block. This applies to both
-`GET /balance/{address}` and initial claim eligibility. Other gRPC errors and
-invalid amounts remain errors. If the HTTP response fails validation or both
-endpoints are unavailable, the balance check fails and admission stops.
+Initial claim eligibility uses the exploratory API with its configured capacity
+retry budget. A transport failure, unavailable service, deadline or
+unimplemented RPC triggers one HTTP read at the latest finalized block. Other
+gRPC errors and invalid amounts remain errors. If the HTTP response fails
+validation or both endpoints are unavailable, the balance check fails and
+admission stops.
 New admission returns 400 if ineligible,
 or 503 if reconciliation/storage is unavailable. Status is queried when a
 client polls a deploy or retries a claim. There is no background polling,

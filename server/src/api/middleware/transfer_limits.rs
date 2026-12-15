@@ -17,7 +17,7 @@ use std::{
 
 const IP_INTERVAL: Duration = Duration::from_secs(15);
 const RECIPIENT_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_KEYS_PER_LIMIT: usize = 16_384;
+pub(super) const MAX_KEYS_PER_LIMIT: usize = 16_384;
 
 pub(crate) struct TransferRateLimits {
     ips: Mutex<Cooldown<IpAddr>>,
@@ -62,20 +62,9 @@ pub(crate) async fn limit_transfer_ip(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(ip) = client_ip(
-        peer.ip(),
-        request.headers(),
-        &config.trusted_proxy_ips,
-        config.forwarded_for_hops,
-    ) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "invalid_forwarded_for".into(),
-                Some("Invalid client IP information from the reverse proxy.".into()),
-            )),
-        )
-            .into_response();
+    let ip = match request_client_ip(peer, request.headers(), &config) {
+        Ok(ip) => ip,
+        Err(response) => return response,
     };
 
     let admitted = limits.ips.lock().unwrap().admit(ip, Instant::now());
@@ -93,6 +82,29 @@ pub(crate) async fn limit_transfer_ip(
             retry_at,
         ),
     }
+}
+
+pub(super) fn request_client_ip(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    config: &AppConfig,
+) -> Result<IpAddr, Response> {
+    client_ip(
+        peer.ip(),
+        headers,
+        &config.trusted_proxy_ips,
+        config.forwarded_for_hops,
+    )
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(
+                "invalid_forwarded_for".into(),
+                Some("Invalid client IP information from the reverse proxy.".into()),
+            )),
+        )
+            .into_response()
+    })
 }
 
 fn client_ip(
@@ -129,7 +141,7 @@ fn seconds_until(deadline: Instant) -> u64 {
     wait.as_secs() + u64::from(wait.subsec_nanos() != 0)
 }
 
-fn rate_limited(code: &str, details: &str, retry_at: Instant) -> Response {
+pub(super) fn rate_limited(code: &str, details: &str, retry_at: Instant) -> Response {
     let seconds = seconds_until(retry_at).max(1);
     let error = ErrorResponse::new(
         code.into(),
@@ -162,7 +174,7 @@ pub(crate) fn extend_retry_after(response: &mut Response, retry_at: Instant) {
     }
 }
 
-struct Cooldown<K> {
+pub(super) struct Cooldown<K> {
     interval: Duration,
     capacity: usize,
     deadlines: HashMap<K, Instant>,
@@ -170,7 +182,7 @@ struct Cooldown<K> {
 }
 
 impl<K: Clone + Eq + Hash> Cooldown<K> {
-    fn new(interval: Duration, capacity: usize) -> Self {
+    pub(super) fn new(interval: Duration, capacity: usize) -> Self {
         Self {
             interval,
             capacity,
@@ -179,7 +191,7 @@ impl<K: Clone + Eq + Hash> Cooldown<K> {
         }
     }
 
-    fn admit(&mut self, key: K, now: Instant) -> Result<Instant, Instant> {
+    pub(super) fn admit(&mut self, key: K, now: Instant) -> Result<Instant, Instant> {
         // Entries are inserted under the same lock with a fixed interval,
         // so expiration order matches admission order.
         while let Some((deadline, _)) = self.expiration_order.front() {

@@ -301,26 +301,23 @@ Invalid address format (400 Bad Request):
 }
 ```
 
-Query failed (400 Bad Request):
-```json
-{
-  "error": "FAUCET: Balance retrieval failed",
-  "details": "Observer returned another address",
-  "timestamp": "2025-10-29T12:34:56.789Z"
-}
-```
+Public `GET` and `HEAD` balance requests share a per-client IP limit of one
+request every 60 seconds. Successful balances can be reused for 60 seconds.
+The faucet coalesces concurrent reads of the same vault address and bounds
+independent reads to the observer. `OPTIONS` preflights do not consume the limit.
 
-The faucet queries the system vault using the observer's gRPC exploratory API
-(default port 40452). A transport error or gRPC `Unavailable`,
-`DeadlineExceeded`, or `Unimplemented` triggers a read of the latest finalized
-balance through the observer's HTTP `GET /api/balance/{address}` (default
-port 40453). The backend verifies the returned address and finalized block
-metadata. The frontend reads the precision and eligibility ceiling from
-`GET /config`.
+The public read uses the observer's gRPC exploratory API with a three-second
+budget and no capacity retries. An explicit gRPC `Unimplemented` response can
+fall back to the observer's HTTP `GET /api/balance/{address}` within the same
+budget. The faucet verifies the address and finalized-block metadata returned
+by that endpoint. `POST /transfer` performs its own fresh eligibility check
+independently of the public balance cache and cooldown.
 
 **Status Codes:**
 - `200 OK` - Balance retrieved successfully
-- `400 Bad Request` - Invalid address format or error querying blockchain
+- `400 Bad Request` - Invalid vault address or forwarding header
+- `429 Too Many Requests` - Client IP cooldown, with `Retry-After`
+- `503 Service Unavailable` - Public read capacity or observer unavailable, with `Retry-After`
 
 ---
 
@@ -484,16 +481,16 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 
 | HTTP Status | Error Type | Description |
 |-------------|------------|-------------|
-| 400 | `Validation Error` / `claim_ineligible` / `FAUCET: Balance retrieval failed` | Invalid input, balance at or above the eligibility ceiling, or balance query failure. Malformed JSON can also return 400. |
+| 400 | `Validation Error` / `claim_ineligible` | Invalid input or balance at or above the eligibility ceiling. Malformed JSON can also return 400. |
 | 408 | Request Timeout | Deploy status query exceeded its 7 second route timeout |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 413 | Payload Too Large | Request body exceeds the 1 MiB limit |
 | 415 | Unsupported Media Type | Missing or unsupported JSON content type on `POST /transfer` |
 | 422 | Unprocessable Entity | Transfer JSON does not match the request schema |
-| 429 | `ip_rate_limited` or `recipient_rate_limited` | The request hit the client IP or recipient limit |
+| 429 | `ip_rate_limited`, `recipient_rate_limited`, or `balance_ip_rate_limited` | The request hit the transfer or public balance limit |
 | 500 | `Internal Server Error` | Deploy status query failed |
 | 502 | See [POST /transfer](#post-transfer) | Permanent submission refusal or unknown submission outcome |
-| 503 | See [POST /transfer](#post-transfer) | Claim or submission temporarily unavailable |
+| 503 | See [POST /transfer](#post-transfer) and [GET /balance](#get-balanceaddress) | Claim, submission, or public balance temporarily unavailable |
 
 ---
 
