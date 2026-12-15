@@ -3,7 +3,8 @@ use anyhow::Context;
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::num::NonZeroU64;
+use std::net::IpAddr;
+use std::num::{NonZeroU64, NonZeroU8};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -55,6 +56,8 @@ pub struct AppConfig {
 
     pub server_host: String,
     pub server_port: u16,
+    pub(crate) trusted_proxy_ips: Vec<IpAddr>,
+    pub(crate) forwarded_for_hops: NonZeroU8,
 
     pub deploy_max_wait_sec: u32,
     pub deploy_check_interval_sec: u32,
@@ -122,6 +125,8 @@ impl AppConfig {
 
             server_host: env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
             server_port: Self::parse_env_or("SERVER_PORT", 8000),
+            trusted_proxy_ips: parse_trusted_proxy_ips(env::var("FAUCET_TRUSTED_PROXY_IPS"))?,
+            forwarded_for_hops: parse_forwarded_for_hops(env::var("FAUCET_X_FORWARDED_FOR_HOPS"))?,
 
             deploy_max_wait_sec: Self::parse_env_or("DEPLOY_MAX_WAIT_SEC", 6),
             deploy_check_interval_sec: Self::parse_env_or("DEPLOY_CHECK_INTERVAL_SEC", 2),
@@ -327,6 +332,37 @@ fn validate_faucet_amounts(
         "FAUCET_MAX_BALANCE must be greater than 0"
     );
     Ok(())
+}
+
+fn parse_trusted_proxy_ips(value: Result<String, env::VarError>) -> anyhow::Result<Vec<IpAddr>> {
+    let value = match value {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .context("FAUCET_TRUSTED_PROXY_IPS must contain comma-separated IP addresses")
+        })
+        .collect()
+}
+
+fn parse_forwarded_for_hops(value: Result<String, env::VarError>) -> anyhow::Result<NonZeroU8> {
+    match value {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .context("FAUCET_X_FORWARDED_FOR_HOPS must be an integer in 1..=255"),
+        Err(env::VarError::NotPresent) => Ok(NonZeroU8::MIN),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn parse_claim_overdue_sec(value: Result<String, env::VarError>) -> anyhow::Result<NonZeroU64> {

@@ -1376,7 +1376,14 @@ mod claim_tests {
     async fn serve(app: Router) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
         (port, server)
     }
 
@@ -2127,7 +2134,7 @@ mod claim_tests {
     }
 
     #[tokio::test]
-    async fn cross_origin_claim_reads_the_queue_refusal_and_wait() {
+    async fn cross_origin_claim_preserves_queue_refusal_and_limits_repeated_posts() {
         // Metadata takes precedence even if the message suggests a per-deployer limit.
         let mut refusal = tonic::Status::resource_exhausted(
             "deploy queue is full for this deployer: limit reached",
@@ -2147,11 +2154,20 @@ mod claim_tests {
         .await;
         config.observer_host = "127.0.0.1".into();
         config.observer_http_port = observer_port;
+        config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
+        config.forwarded_for_hops = std::num::NonZeroU8::new(2).unwrap();
         let node = test_service(config);
         let prepared = prepared_transfer(queue.endpoint());
         let signed = serde_json::to_vec(&prepared).unwrap();
         let id = ClaimNode::deploy_id(&node, &signed).unwrap();
-        let address = "1111222222222222222222222222222222222222";
+        let fixture_address = |key_byte: &str| {
+            let key = SigningKey::from_hex(&key_byte.repeat(32)).unwrap();
+            let public =
+                node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+            node_cli::utils::CryptoUtils::generate_vault_address(&public).unwrap()
+        };
+        let address = fixture_address("01");
+        let other_address = fixture_address("02");
         let root = std::env::temp_dir().join(format!("faucet-claims-{}", uuid::Uuid::new_v4()));
         let claims = crate::services::claims::ClaimStore::open(&root, "A")
             .await
@@ -2169,15 +2185,27 @@ mod claim_tests {
             start_time: std::time::Instant::now(),
         }))
         .await;
-        let response = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{port}/transfer"))
-            .header("origin", "https://wallet.example")
+        let client = reqwest::Client::new();
+        let server_url = format!("http://127.0.0.1:{port}");
+        let transfer_url = format!("{server_url}/transfer");
+        let transfer = |forwarded_for: &str| {
+            client
+                .post(&transfer_url)
+                .header("origin", "https://wallet.example")
+                .header("x-forwarded-for", forwarded_for)
+        };
+        let response = transfer("198.51.100.1, 192.0.2.1")
             .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 503);
-        assert_eq!(response.headers()["retry-after"], "7");
+        let retry_after: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((8..=30).contains(&retry_after));
         assert_eq!(
             response.headers()["access-control-expose-headers"],
             "retry-after"
@@ -2202,6 +2230,94 @@ mod claim_tests {
             persisted,
             serde_json::from_slice::<serde_json::Value>(&legacy).unwrap()
         );
+        let response = transfer("203.0.113.1, 198.51.100.1, 192.0.2.1")
+            .json(&serde_json::json!({"to_address":other_address}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "retry-after"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let retry_after: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=15).contains(&retry_after));
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "ip_rate_limited");
+
+        let response = transfer("198.51.100.2, 192.0.2.1")
+            .json(&serde_json::json!({"to_address":address}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        let retry_after: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=30).contains(&retry_after));
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "recipient_rate_limited");
+        let mut invalid_recipient = other_address.clone();
+        let trailing_char = invalid_recipient.pop().unwrap();
+        invalid_recipient.push(if trailing_char == '1' { '2' } else { '1' });
+        let response = transfer("198.51.100.3, 192.0.2.1")
+            .json(&serde_json::json!({"to_address":invalid_recipient}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "Validation Error");
+        assert_eq!(body["details"], "Invalid checksum");
+
+        for recipient in [other_address, invalid_recipient] {
+            assert!(!root.join("41").join(format!("{recipient}.lock")).exists());
+        }
+        assert_eq!(queue.submitted.lock().unwrap().len(), 1);
+
+        for (forwarded_for, body, expected) in [
+            ("198.51.100.4, 192.0.2.1", "{".to_owned(), 400),
+            ("198.51.100.5, 192.0.2.1", " ".repeat(1024 * 1024 + 1), 413),
+        ] {
+            let response = transfer(forwarded_for)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let response = transfer(forwarded_for)
+                .header("content-type", "application/json")
+                .body("{")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 429);
+        }
+
+        for _ in 0..2 {
+            let response = client
+                .get(format!("{server_url}/config"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let response = client
+                .request(reqwest::Method::OPTIONS, &transfer_url)
+                .header("origin", "https://wallet.example")
+                .header("access-control-request-method", "POST")
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+        }
         faucet.abort();
         observer.abort();
         std::fs::remove_dir_all(root).unwrap();

@@ -155,6 +155,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "reqwest",
+ "rholang",
  "serde",
  "serde_json",
  "time",

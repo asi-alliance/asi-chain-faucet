@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{net::SocketAddr, sync::Arc};
 use tracing::info;
 
 use crate::{
@@ -78,9 +78,13 @@ impl Application {
         info!("Listening on {}", addr);
 
         spawn_log_reporter(self.metrics);
-        axum::serve(listener, self.router)
-            .await
-            .context("Server error")?;
+        axum::serve(
+            listener,
+            self.router
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .context("Server error")?;
 
         Ok(())
     }

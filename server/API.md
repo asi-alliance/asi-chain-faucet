@@ -66,7 +66,10 @@ The recipient's pre-claim balance must be strictly below the ceiling.
 ### POST /transfer
 
 Submits a test ASI transfer for the recipient after checking claim eligibility
-or retries the recipient's saved deploy.
+or retries the recipient's saved deploy. The route admits one attempt per
+client IP every 15 seconds and one per recipient every 30 seconds. Each limit
+applies across changes to the other key. See the [proxy configuration](CONFIGURATION.md#client-ip-behind-a-reverse-proxy)
+for how the server determines the client IP.
 
 **Request:**
 
@@ -83,7 +86,7 @@ Content-Type: application/json
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| to_address | string | Yes | Vault address starting with "1111", at least 40 characters, valid base58 |
+| to_address | string | Yes | Base58 vault address, 40–54 characters, with a valid prefix and checksum |
 
 **Success Response (200 OK):**
 
@@ -160,12 +163,20 @@ With a slot available, a busy recipient lock returns HTTP 409 with
 
 Submission errors carry the affected `deploy_id` and keep its reservation.
 When a retry hint is available, the API returns it in seconds in the
-`Retry-After` header, including for cross-origin browser clients.
+`Retry-After` header, including for cross-origin browser clients. The hint
+respects the active transfer rate limit as well as the queue or claim backoff.
+
+A rate-limited request returns HTTP 429 with `Retry-After` and omits
+`deploy_id`. Clients can keep polling the status of an existing
+`deploy_id` while waiting to submit another request.
 
 | HTTP | Error code | Meaning |
 |---|---|---|
 | 400 | `claim_ineligible` | Balance is at or above the pre-claim eligibility ceiling |
+| 400 | `invalid_forwarded_for` | A trusted proxy supplied an invalid forwarded IP header |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
+| 429 | `ip_rate_limited` | Client IP request cadence or IP limit capacity |
+| 429 | `recipient_rate_limited` | Recipient request cadence or recipient limit capacity |
 | 503 | `claim_unavailable` | Claim capacity, balance, reconciliation, preparation or journal storage is unavailable |
 | 503 | `deploy_pool_busy`, `deploy_admission_busy`, `invalid_deploy_window` | Temporary admission refusal |
 | 503 | `deploy_queue_full` (queue full), `node_unavailable`, `deploy_queue_stopped` | Queue capacity or availability refusal |
@@ -224,7 +235,8 @@ when a pending claim is overdue.
 
 **Processing Flow:**
 
-1. Validate the address, reserve a claim-processing slot and acquire the network/recipient journal lock.
+1. Check the client IP limit, parse the request, validate the address and check the recipient limit.
+   Reserve a claim-processing slot and acquire the network/recipient journal lock.
 2. Resolve a saved claim according to [claim reconciliation](#claim-reconciliation).
 3. Before signing a new claim, require the recipient balance to be below the ceiling. If the saved claim finalized, use a finalized balance at or beyond its inclusion.
 4. Shuffle the configured validators and select the first whose HTTP `/api/status` reports `isReady: true`. Each readiness check has a five-second timeout.
@@ -242,6 +254,7 @@ polling.
 - `200 OK` - A validator confirmed submission. The deploy can still fail before or during execution.
 - `400 Bad Request` - Invalid address (`Validation Error`) or balance at or above the eligibility ceiling (`claim_ineligible`)
 - `409 Conflict` - Another request holds this recipient's claim lock (`claim_busy`)
+- `429 Too Many Requests` - The request hit the client IP or recipient limit. Retry after the indicated wait.
 - `502 Bad Gateway` - Permanent submission refusal or unknown submission outcome
 - `503 Service Unavailable` - Claim processing unavailable, temporary submission refusal, or verification failed before submission with no possible earlier acceptance
 
@@ -433,17 +446,12 @@ For production deployments, it's recommended to restrict allowed origins to your
 
 ## Rate Limiting
 
-The backend limits concurrent transfer processing to 16 claims per process.
-Production deployments can apply request-rate limits at the infrastructure level.
+[Transfer rate limits](#post-transfer) apply independently per client IP and
+per recipient. The backend also has 16 claim-processing slots per process.
 
-- Reverse proxy (nginx, Caddy)
-- API gateway
-- Load balancer
-
-Recommended limits:
-- General requests: 100 requests/minute per IP
-- Transfer requests: 10 requests/hour per IP
-- Balance queries: 60 requests/minute per IP
+An edge or reverse proxy can apply its own request budgets. See
+[Transfer rate limits and proxy configuration](CONFIGURATION.md#transfer-rate-limits)
+for the settings used by the backend.
 
 ---
 
@@ -482,6 +490,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | 413 | Payload Too Large | Request body exceeds the 1 MiB limit |
 | 415 | Unsupported Media Type | Missing or unsupported JSON content type on `POST /transfer` |
 | 422 | Unprocessable Entity | Transfer JSON does not match the request schema |
+| 429 | `ip_rate_limited` or `recipient_rate_limited` | The request hit the client IP or recipient limit |
 | 500 | `Internal Server Error` | Deploy status query failed |
 | 502 | See [POST /transfer](#post-transfer) | Permanent submission refusal or unknown submission outcome |
 | 503 | See [POST /transfer](#post-transfer) | Claim or submission temporarily unavailable |
