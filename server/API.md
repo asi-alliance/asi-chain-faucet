@@ -86,7 +86,7 @@ Content-Type: application/json
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| to_address | string | Yes | Vault address starting with "1111", 40–54 characters, valid Base58 |
+| to_address | string | Yes | Base58 vault address, 40–54 characters, with a valid prefix and checksum |
 
 **Success Response (200 OK):**
 

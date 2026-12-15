@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     Extension, Json as RequestJson,
 };
-use node_cli::vault::validate_address;
+use f1r3fly_rholang::rust::interpreter::util::vault_address::VaultAddress;
 use std::time::Duration;
 
 // Four Base58 prefix characters plus at most 50 for the 36-byte hash
@@ -37,10 +37,10 @@ pub async fn transfer_handler(
         )
             .into_response());
     }
-    validate_address(&request.to_address).map_err(|error| {
+    VaultAddress::parse(&request.to_address).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::validation_error(&error.to_string())),
+            Json(ErrorResponse::validation_error(&error)),
         )
             .into_response()
     })?;

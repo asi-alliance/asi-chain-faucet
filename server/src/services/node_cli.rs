@@ -2160,7 +2160,14 @@ mod claim_tests {
         let prepared = prepared_transfer(queue.endpoint());
         let signed = serde_json::to_vec(&prepared).unwrap();
         let id = ClaimNode::deploy_id(&node, &signed).unwrap();
-        let address = "1111222222222222222222222222222222222222";
+        let fixture_address = |key_byte: &str| {
+            let key = SigningKey::from_hex(&key_byte.repeat(32)).unwrap();
+            let public =
+                node_cli::utils::CryptoUtils::serialize_public_key(&key.public_key(), false);
+            node_cli::utils::CryptoUtils::generate_vault_address(&public).unwrap()
+        };
+        let address = fixture_address("01");
+        let other_address = fixture_address("02");
         let root = std::env::temp_dir().join(format!("faucet-claims-{}", uuid::Uuid::new_v4()));
         let claims = crate::services::claims::ClaimStore::open(&root, "A")
             .await
@@ -2181,10 +2188,13 @@ mod claim_tests {
         let client = reqwest::Client::new();
         let server_url = format!("http://127.0.0.1:{port}");
         let transfer_url = format!("{server_url}/transfer");
-        let response = client
-            .post(&transfer_url)
-            .header("origin", "https://wallet.example")
-            .header("x-forwarded-for", "198.51.100.1, 192.0.2.1")
+        let transfer = |forwarded_for: &str| {
+            client
+                .post(&transfer_url)
+                .header("origin", "https://wallet.example")
+                .header("x-forwarded-for", forwarded_for)
+        };
+        let response = transfer("198.51.100.1, 192.0.2.1")
             .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
@@ -2220,11 +2230,7 @@ mod claim_tests {
             persisted,
             serde_json::from_slice::<serde_json::Value>(&legacy).unwrap()
         );
-        let other_address = "1111333333333333333333333333333333333333";
-        let response = client
-            .post(&transfer_url)
-            .header("origin", "https://wallet.example")
-            .header("x-forwarded-for", "203.0.113.1, 198.51.100.1, 192.0.2.1")
+        let response = transfer("203.0.113.1, 198.51.100.1, 192.0.2.1")
             .json(&serde_json::json!({"to_address":other_address}))
             .send()
             .await
@@ -2244,9 +2250,7 @@ mod claim_tests {
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["error"], "ip_rate_limited");
 
-        let response = client
-            .post(&transfer_url)
-            .header("x-forwarded-for", "198.51.100.2, 192.0.2.1")
+        let response = transfer("198.51.100.2, 192.0.2.1")
             .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
@@ -2260,30 +2264,43 @@ mod claim_tests {
         assert!((1..=30).contains(&retry_after));
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["error"], "recipient_rate_limited");
-        assert_eq!(queue.submitted.lock().unwrap().len(), 1);
-        assert!(!root
-            .join("41")
-            .join(format!("{other_address}.json"))
-            .exists());
-
-        let response = client
-            .post(&transfer_url)
-            .header("x-forwarded-for", "198.51.100.3, 192.0.2.1")
-            .header("content-type", "application/json")
-            .body("{")
+        let mut invalid_recipient = other_address.clone();
+        let trailing_char = invalid_recipient.pop().unwrap();
+        invalid_recipient.push(if trailing_char == '1' { '2' } else { '1' });
+        let response = transfer("198.51.100.3, 192.0.2.1")
+            .json(&serde_json::json!({"to_address":invalid_recipient}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 400);
-        let response = client
-            .post(&transfer_url)
-            .header("x-forwarded-for", "198.51.100.3, 192.0.2.1")
-            .header("content-type", "application/json")
-            .body("{")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 429);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "Validation Error");
+        assert_eq!(body["details"], "Invalid checksum");
+
+        for recipient in [other_address, invalid_recipient] {
+            assert!(!root.join("41").join(format!("{recipient}.lock")).exists());
+        }
+        assert_eq!(queue.submitted.lock().unwrap().len(), 1);
+
+        for (forwarded_for, body, expected) in [
+            ("198.51.100.4, 192.0.2.1", "{".to_owned(), 400),
+            ("198.51.100.5, 192.0.2.1", " ".repeat(1024 * 1024 + 1), 413),
+        ] {
+            let response = transfer(forwarded_for)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let response = transfer(forwarded_for)
+                .header("content-type", "application/json")
+                .body("{")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 429);
+        }
 
         for _ in 0..2 {
             let response = client

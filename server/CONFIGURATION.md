@@ -793,8 +793,9 @@ For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 Each Faucet process admits one `POST /transfer` every 15 seconds per client IP
 and one every 30 seconds per valid recipient address. The IP limit applies
-before the request body is parsed. The recipient limit applies before any
-claim storage or node operation. Both are independent of the balance ceiling.
+before body size and JSON checks. The recipient limit applies after vault
+address validation and before any claim storage or node operation. Both are
+independent of the balance ceiling.
 
 A limited request returns HTTP 429 with `Retry-After` in whole seconds.
 GET endpoints and CORS preflights remain available during that wait.
@@ -821,7 +822,11 @@ listener restricted to the configured peers.
 For a single reverse proxy, set the proxy to overwrite `X-Forwarded-For` with
 the actual client IP and use one hop. For an ingress where a CDN appends the
 client IP, a load balancer appends the CDN peer and the final proxy forwards
-the header unchanged, use two hops.
+the header unchanged, use two hops. Count any address appended by the final
+proxy as well. Enforce the configured path at each origin so every public
+request reaching a trusted peer has the same trusted suffix length. If paths
+vary, have the final proxy determine the client IP and send it as a single
+value with one hop configured. [Proxy count and address selection](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For#selecting_an_ip_address)
 
 Only headers from the configured socket peers are considered. A trusted
 peer with no forwarding header uses its socket IP. If the header is present
