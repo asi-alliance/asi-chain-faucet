@@ -1,7 +1,7 @@
 import { BASE_URL } from "@utils/config";
 import { parseAtomic, validateDecimals } from "@utils/amounts";
 
-export async function getMonetaryConfig() {
+async function fetchMonetaryConfig() {
     const response = await fetch(`${BASE_URL}/config`);
     if (!response.ok) throw new Error("Faucet amount configuration is unavailable");
     const config = await response.json();
@@ -12,19 +12,47 @@ export async function getMonetaryConfig() {
     };
 }
 
+const CONFIG_TTL_MS = 60_000;
+let monetaryConfig: { expiresAt: number; request: ReturnType<typeof fetchMonetaryConfig> } | undefined;
+
+export function getMonetaryConfig() {
+    if (!monetaryConfig || monetaryConfig.expiresAt <= Date.now()) {
+        const request = fetchMonetaryConfig();
+        monetaryConfig = { expiresAt: Date.now() + CONFIG_TTL_MS, request };
+        void request.catch(() => {
+            if (monetaryConfig?.request === request) monetaryConfig = undefined;
+        });
+    }
+    return monetaryConfig.request;
+}
+
 export interface IStatusResponse {
     status: string;
     msg?: string;
 }
 
-export const getBalance = async (walletAddress: string): Promise<string> => {
-    const response = await fetch(`${BASE_URL}/balance/${walletAddress}`, {
+export class BalanceUnavailableError extends Error {
+    readonly retryAfterSeconds: number | null;
+
+    constructor(retryAfter: string | null) {
+        super("The balance preview is temporarily unavailable.");
+        const seconds = retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) : NaN;
+        this.retryAfterSeconds = Number.isSafeInteger(seconds) ? seconds : null;
+    }
+}
+
+export const getBalance = async (walletAddress: string, signal?: AbortSignal): Promise<string> => {
+    const response = await fetch(`${BASE_URL}/balance/${encodeURIComponent(walletAddress)}`, {
         method: "GET",
         mode: "cors",
         credentials: "omit",
         headers: { Accept: "application/json" },
+        signal,
     });
 
+    if (response.status === 429 || response.status === 503) {
+        throw new BalanceUnavailableError(response.headers.get("Retry-After"));
+    }
     if (!response.ok) {
         throw new Error(`Error fetching balance: ${response.statusText}`);
     }

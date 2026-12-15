@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
 
+const PUBLIC_BALANCE_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct NodeCliService {
     config: AppConfig,
     /// The validator inventory captured when the service starts.
@@ -668,14 +670,37 @@ impl NodeCliService {
     }
 
     pub async fn get_balance(&self, address: &str) -> Result<String> {
-        let rholang_query = build_balance_query(address)?;
-        match self
-            .observer_grpc
-            .exploratory_deploy(&rholang_query, None, false)
+        self.read_balance(address, &self.observer_grpc, grpc_balance_unavailable)
             .await
-        {
+    }
+
+    pub async fn get_public_balance(&self, address: &str) -> Result<String> {
+        let grpc = self
+            .observer_grpc
+            .clone()
+            .with_exploratory_retry_budget(Duration::ZERO);
+        tokio::time::timeout(
+            PUBLIC_BALANCE_TIMEOUT,
+            self.read_balance(address, &grpc, |error| {
+                // HTTP balance reads share the same Observer execution capacity.
+                matches!(error, node_cli::Error::Grpc { status, .. }
+                    if status.code() == tonic::Code::Unimplemented)
+            }),
+        )
+        .await
+        .context("Observer public balance query timed out")?
+    }
+
+    async fn read_balance(
+        &self,
+        address: &str,
+        grpc: &F1r3flyApi,
+        use_http_fallback: fn(&node_cli::Error) -> bool,
+    ) -> Result<String> {
+        let rholang_query = build_balance_query(address)?;
+        match grpc.exploratory_deploy(&rholang_query, None, false).await {
             Ok(result) => Ok(result.value()?.as_amount()?.to_string()),
-            Err(error) if grpc_balance_unavailable(&error) => {
+            Err(error) if use_http_fallback(&error) => {
                 warn!(%error, "Observer gRPC balance unavailable, reading finalized balance over HTTP");
                 let balance = self
                     .observer
@@ -1270,7 +1295,7 @@ mod claim_tests {
     use std::{
         collections::HashMap,
         sync::{
-            atomic::{AtomicI64, Ordering},
+            atomic::{AtomicI64, AtomicUsize, Ordering},
             Mutex,
         },
     };
@@ -2865,6 +2890,68 @@ mod claim_tests {
                     matches!(result.unwrap_err().downcast_ref::<node_cli::Error>(),
                     Some(node_cli::Error::Grpc { status: response, .. }) if response.code() == status)
                 );
+            }
+            grpc.abort();
+        }
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn public_balance_only_falls_back_when_grpc_is_unsupported() {
+        let address = "1111222222222222222222222222222222222222";
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let requests = http_requests.clone();
+        let app = Router::new().route(
+            "/api/balance/{address}",
+            get(move || {
+                let requests = requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "address": address, "balance": "7", "blockHash": "abcd", "blockNumber": 12
+                    }))
+                }
+            }),
+        );
+        let (http_port, http) = serve(app).await;
+        for (code, message) in [
+            (
+                tonic::Code::Unavailable,
+                "exploratory query capacity is busy",
+            ),
+            (tonic::Code::Unavailable, "node unavailable"),
+            (tonic::Code::DeadlineExceeded, "deadline exceeded"),
+            (tonic::Code::Unimplemented, "method unimplemented"),
+        ] {
+            let grpc_requests = Arc::new(AtomicUsize::new(0));
+            let requests = grpc_requests.clone();
+            let app = Router::new().fallback(move || {
+                let requests = requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    tonic::Status::new(code, message).into_http::<axum::body::Body>()
+                }
+            });
+            let (grpc_port, grpc) = serve(app).await;
+            let mut config = AppConfig::from_env().unwrap();
+            config.observer_host = "127.0.0.1".into();
+            config.observer_grpc_host = None;
+            config.observer_http_port = http_port;
+            config.observer_grpc_port = grpc_port;
+            config.exploratory_retry_budget_sec = 20;
+            let node = test_service(config);
+            let before = http_requests.load(Ordering::SeqCst);
+            let result = node.get_public_balance(address).await;
+            assert_eq!(grpc_requests.load(Ordering::SeqCst), 1, "{message}");
+            if code == tonic::Code::Unimplemented {
+                assert_eq!(result.unwrap(), "7");
+                assert_eq!(http_requests.load(Ordering::SeqCst), before + 1);
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<node_cli::Error>(),
+                    Some(node_cli::Error::Grpc { status, .. }) if status.code() == code
+                ));
+                assert_eq!(http_requests.load(Ordering::SeqCst), before, "{message}");
             }
             grpc.abort();
         }
