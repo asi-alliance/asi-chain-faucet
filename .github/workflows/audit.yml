@@ -1,0 +1,88 @@
+name: Faucet dependency audit
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-audit:
+    name: Backend dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-audit
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Print audit tool version
+        run: cargo audit --version
+      # Vulnerabilities always fail. Unsound and yanked findings are promoted
+      # to failures; unmaintained and notice advisory kinds stay non-blocking
+      # and are recorded in the report artifact below.
+      - name: Reject vulnerabilities, unsound advisories and yanked versions
+        run: cargo audit --file Cargo.lock --color never --deny unsound --deny yanked
+      - name: Record informational advisories
+        if: always()
+        run: cargo audit --file Cargo.lock --color never --format json > "$GITHUB_WORKSPACE/backend-audit.json" || true
+      - name: Upload dependency audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-dependency-audit
+          path: backend-audit.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  frontend-audit:
+    name: Frontend dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Print audit tool version
+        run: npm --version
+      # High and critical advisories always fail. Moderate, low and info
+      # findings stay non-blocking and are recorded in the report artifact below.
+      - name: Reject high and critical advisories
+        run: npm audit --audit-level=high --color=never
+      - name: Record all advisories
+        if: always()
+        run: npm audit --color=never --json > "$GITHUB_WORKSPACE/frontend-audit.json" || true
+      - name: Upload dependency audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-dependency-audit
+          path: frontend-audit.json
+          if-no-files-found: warn
+          retention-days: 30

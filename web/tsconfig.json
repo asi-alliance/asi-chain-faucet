@@ -17,22 +17,21 @@
         "noFallthroughCasesInSwitch": true,
         "noUncheckedSideEffectImports": true,
 
-        "baseUrl": ".",
         "paths": {
-            "@api/*": ["src/api/*"],
-            "@assets/*": ["src/assets/*"],
-            "@pages/*": ["src/pages/*"],
-            "@layouts/*": ["src/layouts/*"],
-            "@components/*": ["src/components/*"],
-            "@context/*": ["src/context/*"],
-            "@domains/*": ["src/domains/*"],
-            "@hooks/*": ["src/hooks/*"],
-            "@router/*": ["src/router/*"],
-            "@sections/*": ["src/sections/*"],
-            "@services/*": ["src/services/*"],
-            "@utils/*": ["src/utils/*"],
-            "@data/*": ["src/data/*"],
-            "@store/*": ["src/store/*"]
+            "@api/*": ["./src/api/*"],
+            "@assets/*": ["./src/assets/*"],
+            "@pages/*": ["./src/pages/*"],
+            "@layouts/*": ["./src/layouts/*"],
+            "@components/*": ["./src/components/*"],
+            "@context/*": ["./src/context/*"],
+            "@domains/*": ["./src/domains/*"],
+            "@hooks/*": ["./src/hooks/*"],
+            "@router/*": ["./src/router/*"],
+            "@sections/*": ["./src/sections/*"],
+            "@services/*": ["./src/services/*"],
+            "@utils/*": ["./src/utils/*"],
+            "@data/*": ["./src/data/*"],
+            "@store/*": ["./src/store/*"]
         }
     },
     "include": ["src", "vite.config.ts"]
