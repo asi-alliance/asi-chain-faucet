@@ -28,7 +28,7 @@ anyhow = "1.0.104"
 
 # Utilities
 regex = "1.13.1"
-# Retained at 0.4: node_cli 0.3.2 exposes num-bigint 0.4 values, and faucet
+# Retained at 0.4: node_cli 0.3.3 exposes num-bigint 0.4 values, and faucet
 # balances must stay byte-for-byte exact without string conversion.
 num-bigint = "0.4.8"
 # Maintained replacement for the unmaintained dotenv crate.
@@ -43,7 +43,8 @@ rand = "0.9.5"
 reqwest = { version = "0.12.28", features = ["json", "rustls-tls"], default-features = false }
 
 # The client decodes typed admission refusals and queue cause metadata.
-node_cli = { git = "https://github.com/F1R3FLY-io/rust-client.git", rev = "e2ce43e47090059b01446a5d0edd55e75cc2ac7e", default-features = false }
+# Rust client v0.3.3, pinned to the release commit with the CLI disabled.
+node_cli = { git = "https://github.com/F1R3FLY-io/rust-client.git", rev = "9bf296a5b57a6f6e1fc0eec1782ccb8b200e5964", default-features = false }
 
 # The saved deploy is protobuf. Decode it into the node's own request types so
 # observer reconciliation carries the exact signed fields, including parameters.
