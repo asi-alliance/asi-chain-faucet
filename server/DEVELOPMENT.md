@@ -67,8 +67,9 @@ git clone https://github.com/asi-alliance/asi-chain-faucet.git
 cd asi-chain-faucet/server
 ```
 
-The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
-at the revision in [Cargo.toml](Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
+with CLI features disabled. [Cargo.toml](Cargo.toml) pins the release commit
+`9bf296a5b57a6f6e1fc0eec1782ccb8b200e5964`.
 Cargo fetches the client automatically.
 [Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
 Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
@@ -424,7 +425,7 @@ warnings remain and are retained deliberately.
 
 | Crate | Current | Newer line | Decision |
 | --- | --- | --- | --- |
-| `reqwest` | `0.12.28` | `0.13.5` | Retain. `node_cli 0.3.2` uses `reqwest 0.12`; upgrading only the direct line would link two HTTP/TLS stacks and change the default rustls provider and root handling. Revisit when the pinned client moves. |
+| `reqwest` | `0.12.28` | `0.13.5` | Retain. `node_cli 0.3.3` uses `reqwest 0.12`; upgrading only the direct line would link two HTTP/TLS stacks and change the default rustls provider and root handling. Revisit when the pinned client moves to a newer `reqwest` line. |
 | `rand` | `0.9.5` | `0.10.4` | Retain. The client/node graph shares `rand 0.9.5`, and the faucet only uses it to select a validator. `0.10` renames APIs without a security benefit here. Revisit with the client. |
 | `num-bigint` | `0.4.8` | `0.5.1` | Retain. `node_cli::vault::parse_amount` returns `num-bigint 0.4` values; `0.5` would create two incompatible `BigUint` types and force string conversion. Revisit with the client so exact uint256 amounts stay covered. |
 
