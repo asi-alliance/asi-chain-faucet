@@ -3,7 +3,7 @@
 # ASI Chain: Faucet
 
 [![Status](https://img.shields.io/badge/Status-BETA-FFA500?style=for-the-badge)](https://github.com/asi-alliance/asi-chain-faucet)
-[![Version](https://img.shields.io/badge/Version-0.1.0-A8E6A3?style=for-the-badge)](https://github.com/asi-alliance/asi-chain-faucet/releases)
+[![Version](https://img.shields.io/badge/Version-0.3.0-A8E6A3?style=for-the-badge)](https://github.com/asi-alliance/asi-chain-faucet/releases)
 [![License](https://img.shields.io/badge/License-Apache%202.0-1A1A1A?style=for-the-badge)](LICENSE)
 [![Docs](https://img.shields.io/badge/Docs-Available-C4F0C1?style=for-the-badge)](https://docs.asichain.io)
 
@@ -49,7 +49,9 @@ The ASI Chain Faucet consists of two main components working together to provide
 - **Token Distribution** - Send a configured amount of test ASI tokens to valid testnet addresses
 - **Balance Validation** - Requires the recipient's pre-claim balance to be strictly below the eligibility ceiling
 - **Transaction Tracking** - Monitor the status of token transfers using deploy IDs
-- **Address Validation** - Validates ASI address format before processing requests
+- **Durable Claim Recovery** - Saves each signed deploy before submission, reuses the original deploy ID on retry and reconciles never-observed claims with the observer before releasing a reservation
+- **Rate Limiting** - Per-process transfer admission (one request per client IP every 15 seconds and per recipient every 30 seconds) and public balance read cooldown (one request per client IP every 60 seconds), with `Retry-After` responses and trusted reverse-proxy support
+- **Address Validation** - Validates ASI vault address format, length, base58 encoding and checksum before processing requests
 - **Multi-Node Support** - Selects a reachable validator for submission; balance and finalization queries use the observer
 - **CORS Enabled** - Full CORS support for cross-origin requests from the web interface
 - **Critical Error Alerts** - Optional Mattermost notifications for unreachable validators, submission errors, deploy failures and overdue pending claims, with per-event-type throttling
@@ -126,7 +128,27 @@ pending, follow the
 [reservation recovery procedure](server/CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
 before changing any journal files. `FAUCET_CLAIM_OVERDUE_SEC` (default 1800
 seconds) controls when a retried pending claim raises an alert. Journals that
-predate `reserved_at` are aged from their file time.
+predate `reserved_at` are aged from their file time. Observer endpoints used
+for reconciliation must be served directly without redirects.
+
+Pending claim retries persist a 30-second resubmission deadline. Before it
+expires, the API returns HTTP 503 `deploy_submission_unknown` with the saved
+`deploy_id` and `Retry-After` while observer reconciliation continues. Claim
+and submission errors carry machine-readable codes in `error` and explanations
+in `details`; see [server/API.md](server/API.md).
+
+Each process enforces local transfer rate limits and public balance read limits.
+Behind a reverse proxy, set `FAUCET_TRUSTED_PROXY_IPS` and
+`FAUCET_X_FORWARDED_FOR_HOPS` and restrict direct access to the listener;
+malformed forwarded headers return HTTP 400. Limits start empty on restart and
+are not shared across processes. Request bodies are limited to 1 MiB, and
+transfer recipients need a base58 vault address with the `1111` prefix, 40–54
+characters and a valid checksum.
+
+Startup validates `OBSERVER_HOST`, `OBSERVER_GRPC_HOST`, both observer ports and
+`FAUCET_CLAIM_OVERDUE_SEC`; malformed values stop the service. The validator
+inventory is captured at startup, so restart the service after changing
+`NODE_HOSTS` or node ports.
 
 ### Running the Frontend
 
@@ -255,7 +277,7 @@ asi-chain-faucet/
 │  │  • GET  /balance/:addr   - Balance queries                  │ │
 │  │  • GET  /deploy/:id      - Transaction status               │ │
 │  │                                                             │ │
-│  │  Middleware: CORS, Compression, Timeout, Request ID         │ │
+│  │  Middleware: CORS, Compression, Request ID, Rate limits     │ │
 │  └─────────────────────────────────────────────────────────────┘ │
 │                              │                                   │
 │  ┌─────────────────────────────────────────────────────────────┐ │
@@ -318,9 +340,9 @@ See [server/Cargo.toml](server/Cargo.toml) and [web/package.json](web/package.js
 **[server/README.md](server/README.md)** - Backend overview, quick start, architecture, and navigation
 
 **[server/API.md](server/API.md)** - Complete API reference
-- All endpoints (GET /config, POST /transfer, GET /balance, GET /deploy)
+- All endpoints (GET /config, POST /transfer, GET/HEAD /balance, GET /deploy)
 - Request/response formats
-- Error codes and handling
+- Error codes, rate limits and handling
 - CORS configuration
 - Usage examples with curl
 
@@ -352,7 +374,7 @@ The frontend workflows reject other branches and tags before requesting AWS
 credentials. The frontend deployment target for `main` is currently undefined.
 Testnet uses the `asi-chain-faucet-prod-frontend` CodeBuild project in `us-east-1`.
 
-GitHub requires the manual workflow files on the default branch (`testnet`).
+GitHub requires the manual workflow files on the default branch (`main`).
 Each run uses the workflow version on the selected branch, so the updated Dev
 workflow must also reach `dev` before its branch check takes effect there.
 [GitHub's manual workflow guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)

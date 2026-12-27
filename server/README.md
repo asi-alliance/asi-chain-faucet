@@ -79,7 +79,26 @@ for claims that remain pending and legacy reservations without an original
 network snapshot. Entries written before `reserved_at` was added are aged from
 the journal file time.
 Review `FAUCET_CLAIM_OVERDUE_SEC` (default 1800 seconds) for the pending-claim
-alert threshold.
+alert threshold. Observer endpoints used for reconciliation must be served
+directly without redirects.
+
+Each process enforces local `POST /transfer` limits (one attempt per client IP
+every 15 seconds and per validated recipient every 30 seconds) and public
+`GET`/`HEAD /balance/{address}` limits (one attempt per client IP every 60
+seconds). Behind a reverse proxy, set `FAUCET_TRUSTED_PROXY_IPS` and
+`FAUCET_X_FORWARDED_FOR_HOPS`; malformed forwarded headers return HTTP 400.
+Limits reset on restart and are not shared across processes. Transfer bodies
+are limited to 1 MiB, and transfer recipients must pass base58 vault address
+validation with the `1111` prefix, 40–54 characters and a valid checksum.
+
+Pending claim retries persist a 30-second resubmission deadline and return HTTP
+503 `deploy_submission_unknown` with the original `deploy_id` and `Retry-After`
+until it passes, while observer reconciliation continues. Claim and submission
+errors use machine-readable `error` codes with explanations in `details`; see
+[API.md](API.md). Startup validates observer hosts, ports and
+`FAUCET_CLAIM_OVERDUE_SEC`; malformed values prevent startup. The validator
+inventory is captured at startup, so restart after changing `NODE_HOSTS` or
+node ports.
 
 ---
 
@@ -106,7 +125,10 @@ src/
 │   │   ├── balance.rs
 │   │   └── deploy.rs
 │   └── middleware/      # Custom middleware
-│       └── request_id.rs
+│       ├── balance_limits.rs
+│       ├── mod.rs
+│       ├── request_id.rs
+│       └── transfer_limits.rs
 │
 └── services/            # Business logic
     ├── mod.rs
@@ -118,7 +140,7 @@ src/
 
 ### Request Flow
 
-1. **Middleware Chain** - Request ID, CORS, Body limit, Timeout
+1. **Middleware Chain** - Request ID, CORS, compression, 1 MiB body limit, client IP resolution, transfer and public balance rate limits, and a 7-second deploy-status timeout
 2. **Handler** - Route-specific processing
 3. **Service Layer** - Business logic and blockchain interaction
 4. **Response** - JSON serialization and compression
@@ -154,7 +176,7 @@ src/
 **API Endpoints:**
 - `GET /config` - Public precision, atomic amounts and eligibility policy
 - `POST /transfer` - Send tokens to address
-- `GET /balance/:address` - Query address balance
+- `GET`/`HEAD /balance/:address` - Query address balance
 - `GET /deploy/:deploy_id` - Check transaction status
 
 **Key Configuration:**
@@ -170,7 +192,14 @@ ALERTS_ENABLED=false           # default: false
 MATTERMOST_WEBHOOK_URL=        # required when ALERTS_ENABLED=true
 ALERT_ENVIRONMENT=unknown      # environment label shown in alerts
 FAUCET_CLAIM_OVERDUE_SEC=1800  # pending-claim alert threshold; never releases
+FAUCET_TRUSTED_PROXY_IPS=      # exact socket peer IPs allowed to supply X-Forwarded-For
+FAUCET_X_FORWARDED_FOR_HOPS=1  # client IP position from the right of X-Forwarded-For
 ```
+
+**Rate limits:** Transfer requests are limited per client IP and per recipient;
+public balance reads are limited per client IP. See
+[CONFIGURATION.md](CONFIGURATION.md#transfer-rate-limits) for limits and trusted
+proxy setup.
 
 **Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable, a transfer or deploy fails, or a pending reservation stays reserved past `FAUCET_CLAIM_OVERDUE_SEC`. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list, webhook setup and the [manual recovery guide](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation).
 
