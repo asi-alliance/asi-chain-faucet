@@ -72,8 +72,9 @@ The ASI Chain Faucet consists of two main components working together to provide
 
 ### Running the Backend
 
-The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
-at the revision in [Cargo.toml](server/Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
+with CLI features disabled. [Cargo.toml](server/Cargo.toml) pins the release commit
+`9bf296a5b57a6f6e1fc0eec1782ccb8b200e5964`.
 Cargo fetches the client automatically.
 [Cargo.lock](server/Cargo.lock) records the exact client and node protocol revisions.
 Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
