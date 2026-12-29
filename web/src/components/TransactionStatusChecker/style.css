@@ -1,12 +1,18 @@
-.Deploying {
+.status-checker-container {
+    display: grid;
+    gap: 0.5rem;
+    justify-items: start;
+    min-width: 0;
+}
+
+.status-checker-container [data-state="waiting"] > :first-child {
     color: var(--accent-color);
 }
 
-.Finalized {
+.status-checker-container [data-state="finalized"] {
     color: var(--success-color);
 }
 
-.DeployError,
-.Unknown {
+.status-checker-container [data-state="failed"] {
     color: var(--error-color);
 }

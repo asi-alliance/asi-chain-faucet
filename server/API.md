@@ -346,6 +346,17 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 }
 ```
 
+**Status: FinalizedPendingDetails**
+```json
+{
+  "status": "FinalizedPendingDetails"
+}
+```
+
+Finality has been reported, but the observer has yet to confirm the execution
+and transfer result. Keep checking the same deploy ID. A later report can
+still reveal a vault rejection and return `DeployError`.
+
 **Status: Deploying**
 ```json
 {
@@ -374,14 +385,19 @@ GET /deploy/<deploy_id-returned-by-transfer> HTTP/1.1
 | Status | Description |
 |--------|-------------|
 | Deploying | Observer reports `Pending` and the faucet found no queue rejection or execution error |
-| Finalized | Observer reports canonical finalization and no execution or vault-transfer error was found in available detail |
+| FinalizedPendingDetails | A validator or observer reports finalization. Transfer verification is pending |
+| Finalized | Observer reports canonical finalization and the execution and transfer report shows no error |
 | DeployError | Execution failure, expiry, vault transfer rejection or deploy queue rejection |
 | Unknown | Observer returned an unrecognized finalization state |
 
 When the observer reports `Pending` without an inclusion block, the faucet
-also checks configured validators for queue-local rejections. A rejection can
-appear as `DeployError` here. Reservations are handled on the next transfer
-request as described in [claim reconciliation](#claim-reconciliation).
+also checks configured validators. A finalized block hash from a ready
+validator on the matching network and shard takes precedence over a local
+queue rejection. Conflicting block hashes or a conflicting failure prevent
+this fallback. A queue rejection alone can appear as `DeployError`.
+
+The faucet never caches `FinalizedPendingDetails` or releases a reservation
+based on a validator report. See [claim reconciliation](#claim-reconciliation).
 
 **Error Responses:**
 
@@ -408,7 +424,8 @@ Query failed (500 Internal Server Error):
 - Connects to the read-only observer via HTTP (default port 40453)
 - Returns immediately on a terminal status. Otherwise, polls at `DEPLOY_CHECK_INTERVAL_SEC` intervals (default 2 seconds) for up to `max(1, DEPLOY_MAX_WAIT_SEC / DEPLOY_CHECK_INTERVAL_SEC)` attempts using integer division (`DEPLOY_MAX_WAIT_SEC` defaults to 6 seconds)
 - Returns HTTP 500 if the observer's finalization endpoint returns HTTP 404
-- Returns HTTP 408 if the seven-second route timeout expires
+- Stops waiting for optional execution details and additional polls after six seconds. Returns the last available status if a refresh stalls
+- Returns HTTP 408 if the seven-second route timeout expires. A client can retry the same GET after a timeout, network error, HTTP 429 or HTTP 5xx
 
 **Status Codes:**
 - `200 OK` - Deploy status retrieved successfully (even if status is error)

@@ -9,13 +9,14 @@ import { type ReactElement } from "react";
 import "./style.css";
 
 const TransactionStatusCheckSection = (): ReactElement => {
-    const { lastTransactionHash, startTransactionPolling } =
+    const { lastTransactionHash, pollGeneration, startTransactionPolling } =
         useFaucetTransactions();
 
     const { setValue, isValueValid, validationMessages } =
         useInputWithValidation(DEPLOY_ID_VALIDATION_CONFIG);
 
-    const updateTransactionHash = (hash: string): void => {
+    const updateTransactionHash = (value: string): void => {
+        const hash = value.trim();
         if (hash !== lastTransactionHash) startTransactionPolling(hash);
         setValue(hash);
     };
@@ -35,7 +36,7 @@ const TransactionStatusCheckSection = (): ReactElement => {
 
                 {isValueValid && (
                     <div className="hash-section-controls">
-                        <TransactionStatusChecker />
+                        <TransactionStatusChecker key={pollGeneration} />
                     </div>
                 )}
                 <div className="hash-validation-messages-block">

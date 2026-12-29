@@ -26,11 +26,6 @@ export function getMonetaryConfig() {
     return monetaryConfig.request;
 }
 
-export interface IStatusResponse {
-    status: string;
-    msg?: string;
-}
-
 export class BalanceUnavailableError extends Error {
     readonly retryAfterSeconds: number | null;
 
@@ -95,23 +90,4 @@ export const faucetTokens = async (walletAddress: string): Promise<string> => {
     }
 
     return data?.deploy_id;
-};
-
-export const getTransactionStatus = async (
-    deployId: string
-): Promise<IStatusResponse> => {
-    const response = await fetch(`${BASE_URL}/deploy/${deployId}`, {
-        method: "GET",
-        mode: "cors",
-        credentials: "omit",
-        headers: { Accept: "application/json" },
-    });
-
-    if (!response.ok) {
-        throw new Error(`Error on check deploy_id: ${response.statusText}`);
-    }
-
-    const data = await response.json();
-
-    return data;
 };

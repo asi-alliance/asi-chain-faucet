@@ -45,7 +45,7 @@ jobs:
       - name: Run frontend tests
         run: |
           mkdir -p "$GITHUB_WORKSPACE/test-results"
-          npm run test:amounts 2>&1 | tee "$GITHUB_WORKSPACE/test-results/frontend.log"
+          npm test 2>&1 | tee "$GITHUB_WORKSPACE/test-results/frontend.log"
       - name: Build frontend
         run: npm run build 2>&1 | tee "$GITHUB_WORKSPACE/test-results/frontend-build.log"
       - name: Lint frontend

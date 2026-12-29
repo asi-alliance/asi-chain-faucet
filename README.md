@@ -171,6 +171,12 @@ npm run dev
 
 Frontend available at `http://localhost:5173`.
 
+The TX status checker retries temporary errors every 30 seconds or after
+a longer `Retry-After` delay. When finality is reported before the transfer
+result arrives, it shows **Finalized** with **Transfer result pending** and
+continues checking the same deploy ID. **Check again** restarts status
+checks without submitting another claim.
+
 ### Running the Frontend in Docker
 
 The image builds with `VITE_BASE_URL=/api`, a build-time setting baked into the
@@ -397,7 +403,7 @@ The **Faucet tests** workflow runs for pull requests targeting `dev` or `main`,
 pushes to either branch, and manual runs. It checks backend formatting and runs
 `cargo test --locked --all-targets` with the toolchain in
 `server/rust-toolchain.toml` and the committed Cargo git dependency.
-**Faucet frontend tests** runs the amount tests, TypeScript/Vite build and lint
+**Faucet frontend tests** runs the amount and deploy status tests, TypeScript/Vite build and lint
 with Node.js 24, plus the Nginx proxy smoke test. On the same branches it runs
 when files in `web/`, its own workflow or a frontend deployment workflow change.
 Both test workflows also support manual runs.
@@ -408,7 +414,7 @@ To run the same checks locally after installing the prerequisites:
 
 ```bash
 (cd server && cargo fmt --all -- --check && cargo test --locked --all-targets)
-(cd web && npm ci --no-audit --no-fund && npm run test:amounts && npm run build && npm run lint)
+(cd web && npm ci --no-audit --no-fund && npm test && npm run build && npm run lint)
 (cd web && ./tests/nginx-proxy-smoke.sh)  # requires Docker with Compose
 ```
 

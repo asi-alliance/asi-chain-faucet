@@ -3,7 +3,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 3.125rem;
+    min-height: 3.125rem;
+    overflow-wrap: anywhere;
 }
 
 .hash-validation-messages-block {

@@ -11,17 +11,9 @@ const enum FaucetCoins {
     ASI = "ASI",
 }
 
-enum DeployStatuses {
-    DEPLOYING = "Deploying",
-    FINALIZED = "Finalized",
-    DEPLOY_ERROR = "DeployError",
-    UNKNOWN = "Unknown",
-}
-
 export {
     MAX_POLL_MS,
     POLL_INTERVAL_SEC,
     MINUTES_TO_MS_MULTIPLIER,
     FaucetCoins,
-    DeployStatuses,
 };
