@@ -14,6 +14,9 @@ use std::time::Duration;
 use tracing::{error, warn};
 
 const PUBLIC_BALANCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Leave the route time to return the latest verdict even if a retry or
+/// the observer's execution report stalls.
+pub(crate) const DEPLOY_POLL_BUDGET: Duration = Duration::from_secs(6);
 
 pub struct NodeCliService {
     config: AppConfig,
@@ -24,7 +27,7 @@ pub struct NodeCliService {
     observer_grpc: F1r3flyApi,
     /// One gRPC client per distinct validator endpoint; clones share channels.
     validator_apis: HashMap<String, F1r3flyApi>,
-    queues: Vec<NodeHttp>,
+    queues: Vec<Endpoint>,
     status_client: reqwest::Client,
     readiness_client: reqwest::Client,
     /// Terminal deploy verdicts, answerable without another upstream lookup.
@@ -193,6 +196,10 @@ async fn read_node_status(
     http_port: u16,
 ) -> Result<NodeStatus> {
     let endpoint = Endpoint::parse(&format!("http://{host}:{http_port}"))?;
+    read_endpoint_status(client, &endpoint).await
+}
+
+async fn read_endpoint_status(client: &reqwest::Client, endpoint: &Endpoint) -> Result<NodeStatus> {
     // A redirect could supply a different node's identity.
     let response = client.get(format!("{endpoint}/api/status")).send().await?;
     anyhow::ensure!(
@@ -315,6 +322,7 @@ pub struct DeployInfo {
     pub finalization: DeployFinalizationStatus,
     pub system_deploy_error: Option<String>,
     pub errored: bool,
+    pub detail_known: bool,
 }
 
 /// Terminal deploy statuses never change, so a bounded cache answers repeat
@@ -348,9 +356,16 @@ fn cacheable_terminal(status: &DeployFinalizationStatus) -> bool {
     matches!(status.state.as_str(), "Finalized" | "Failed" | "Expired")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueCheck {
+    PublicStatus,
+    RejectionsOnly,
+}
+
 /// The observer's `/api/deploy/{id}` detail. `known` is false when the read
 /// failed or the deploy had no detail, so a terminal verdict without confirmed
 /// execution detail is not cached.
+#[derive(Default)]
 struct DeployDetail {
     system_deploy_error: Option<String>,
     errored: bool,
@@ -412,7 +427,7 @@ impl NodeCliService {
         let mut queues = Vec::new();
         for (host, port) in queue_endpoints {
             // Queue probes are best effort. A bad queue must not hide the observer's verdict.
-            match Endpoint::parse(&format!("http://{host}:{port}")).and_then(NodeHttp::new) {
+            match Endpoint::parse(&format!("http://{host}:{port}")) {
                 Ok(queue) => queues.push(queue),
                 Err(error) => warn!(%host, %port, %error, "Cannot initialize queue status client"),
             }
@@ -435,17 +450,10 @@ impl NodeCliService {
     }
 
     async fn finalization_status(&self, id: &str) -> Result<DeployFinalizationStatus> {
-        let status = self
-            .observer
+        self.observer
             .deploy_finalization_status(id)
             .await?
-            .ok_or_else(|| self.missing_finalization_status())?;
-        if status.state == "Pending" && status.latest_block_hash.is_none() {
-            if let Some(rejection) = self.queue_rejection(id).await {
-                return Ok(rejection);
-            }
-        }
-        Ok(status)
+            .ok_or_else(|| self.missing_finalization_status())
     }
 
     fn missing_finalization_status(&self) -> anyhow::Error {
@@ -456,35 +464,83 @@ impl NodeCliService {
         )
     }
 
-    /// Queue-local verdicts are diagnostic only. An unavailable queue must
-    /// neither mask the observer's status nor consume the entire polling deadline.
-    async fn queue_rejection(&self, id: &str) -> Option<DeployFinalizationStatus> {
+    /// Reuse the bounded rejection probes when the observer has no inclusion.
+    /// A validator can supply a finality hint for the UI, never a claim verdict.
+    async fn queue_status(&self, id: &str, check: QueueCheck) -> Option<DeployFinalizationStatus> {
         let mut queues = self.queues.iter();
         let mut probes = tokio::task::JoinSet::new();
         tokio::time::timeout(Duration::from_secs(2), async {
+            let mut rejection = None;
+            let mut finalized: Option<(Endpoint, DeployFinalizationStatus)> = None;
             loop {
                 while probes.len() < 4 {
                     let Some(queue) = queues.next().cloned() else {
                         break;
                     };
-                    let id = id.to_owned();
+                    let client = self.status_client.clone();
+                    let url = format!("{queue}/api/deploy-finalization-status/{id}");
                     probes.spawn(async move {
-                        tokio::time::timeout(
-                            Duration::from_secs(1),
-                            queue.deploy_finalization_status(&id),
-                        )
-                        .await
-                        .ok()?
-                        .ok()
-                        .flatten()
+                        let response = client
+                            .get(url)
+                            .timeout(Duration::from_secs(1))
+                            .send()
+                            .await
+                            .ok()?;
+                        if !response.status().is_success() {
+                            return None;
+                        }
+                        let status = response.json::<DeployFinalizationStatus>().await.ok()?;
+                        Some((queue, status))
                     });
                 }
-                if let Ok(Some(status)) = probes.join_next().await? {
-                    if status.state == "Rejected" {
-                        return Some(status);
+                let Some(answer) = probes.join_next().await else {
+                    break;
+                };
+                let Ok(Some((queue, status))) = answer else {
+                    continue;
+                };
+                match status.state.as_str() {
+                    "Rejected" if check == QueueCheck::RejectionsOnly => return Some(status),
+                    "Rejected" => rejection = Some(status),
+                    _ if check == QueueCheck::RejectionsOnly => continue,
+                    "Finalized" => {
+                        let hash = status.latest_block_hash.as_deref()?;
+                        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        if finalized.as_ref().is_some_and(|(_, prev)| {
+                            prev.latest_block_hash != status.latest_block_hash
+                        }) {
+                            return None;
+                        }
+                        finalized = Some((queue, status));
                     }
+                    // Do not pick a winner among conflicting canonical reports.
+                    "Failed" | "Expired" => return None,
+                    _ => {}
                 }
             }
+            let Some((queue, status)) = finalized else {
+                return rejection;
+            };
+            let (observer, validator) = tokio::try_join!(
+                read_endpoint_status(&self.status_client, self.observer.endpoint()),
+                read_endpoint_status(&self.status_client, &queue),
+            )
+            .ok()?;
+            if self
+                .config
+                .expected_shard_id
+                .as_ref()
+                .is_some_and(|expected| *expected != observer.shard_id)
+            {
+                return None;
+            }
+            TransferCompatibility::from_status(&observer)
+                .ok()?
+                .validate_validator(&validator)
+                .ok()?;
+            Some(status)
         })
         .await
         .ok()
@@ -738,18 +794,15 @@ impl NodeCliService {
             return Ok(cached);
         }
         let result = self.poll_deploy_info(&id).await;
-        *state = Some(match &result {
-            Ok((info, _)) => Ok(info.clone()),
-            Err(error) => Err(error.to_string()),
-        });
-        if let Ok((info, detail_known)) = &result {
-            if *detail_known && cacheable_terminal(&info.finalization) {
+        *state = Some(result.as_ref().cloned().map_err(ToString::to_string));
+        if let Ok(info) = &result {
+            if info.detail_known && cacheable_terminal(&info.finalization) {
                 self.cache_deploy_info(&id, info.clone());
             }
         }
         drop(state);
         self.finish_deploy_flight(&id, &flight);
-        result.map(|(info, _)| info)
+        result
     }
 
     fn cached_deploy_info(&self, id: &str) -> Option<DeployInfo> {
@@ -811,21 +864,41 @@ impl NodeCliService {
         }
     }
 
-    /// Return the deploy status and whether the execution detail was confirmed.
-    async fn poll_deploy_info(&self, id: &str) -> Result<(DeployInfo, bool)> {
+    async fn poll_deploy_info(&self, id: &str) -> Result<DeployInfo> {
+        use tokio::time::{sleep_until, timeout_at, Instant};
+
+        let deadline = Instant::now() + DEPLOY_POLL_BUDGET;
         let max_wait = self.config.deploy_max_wait_sec;
         let check_interval = self.config.deploy_check_interval_sec;
-        let max_attempts = (max_wait / check_interval).max(1);
-
-        let mut latest = None;
-        for attempt in 0..max_attempts {
-            let lib_status = self.finalization_status(id).await?;
+        let mut attempts_left = (max_wait / check_interval).max(1);
+        // Only the first status read is essential. The route timeout applies
+        // if the observer never supplies a verdict.
+        let mut lib_status = self.finalization_status(id).await?;
+        loop {
+            attempts_left -= 1;
+            if lib_status.state == "Pending" && lib_status.latest_block_hash.is_none() {
+                let probe = self.queue_status(id, QueueCheck::PublicStatus);
+                if let Ok(Some(status)) = timeout_at(deadline, probe).await {
+                    if status.state == "Finalized" {
+                        // Only the observer can confirm execution and vault errors.
+                        return Ok(DeployInfo {
+                            finalization: status,
+                            system_deploy_error: None,
+                            errored: false,
+                            detail_known: false,
+                        });
+                    }
+                    lib_status = status;
+                }
+            }
 
             let DeployDetail {
                 system_deploy_error,
                 errored,
                 known,
-            } = self.fetch_deploy_error(id).await;
+            } = timeout_at(deadline, self.fetch_deploy_error(id))
+                .await
+                .unwrap_or_default();
 
             if errored || system_deploy_error.is_some() {
                 self.alert_deploy_error(id, &lib_status.state, &system_deploy_error);
@@ -837,19 +910,23 @@ impl NodeCliService {
                 finalization: lib_status,
                 system_deploy_error,
                 errored,
+                detail_known: known,
             };
 
-            if info.finalization.is_terminal() {
-                return Ok((info, known));
+            let next_check = Instant::now() + Duration::from_secs(check_interval.into());
+            if info.finalization.is_terminal() || attempts_left == 0 || next_check >= deadline {
+                return Ok(info);
             }
-            latest = Some((info, known));
-
-            if attempt + 1 < max_attempts {
-                tokio::time::sleep(std::time::Duration::from_secs(check_interval as u64)).await;
-            }
+            sleep_until(next_check).await;
+            lib_status = match timeout_at(deadline, self.finalization_status(id)).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(error)) => {
+                    warn!(%id, %error, "Cannot refresh deploy status");
+                    return Ok(info);
+                }
+                Err(_) => return Ok(info),
+            };
         }
-
-        latest.ok_or_else(|| anyhow::anyhow!("no deploy status returned"))
     }
 
     /// Ask the observer to reconcile a saved deploy. `None` means the observer
@@ -1022,7 +1099,7 @@ impl NodeCliService {
         };
 
         if status.state == "Pending" && status.latest_block_hash.is_none() {
-            if let Some(rejection) = self.queue_rejection(id).await {
+            if let Some(rejection) = self.queue_status(id, QueueCheck::RejectionsOnly).await {
                 self.report_deploy_failure(id, &rejection);
             }
         }
@@ -1096,24 +1173,24 @@ impl NodeCliService {
         match self.observer.get_deploy(id).await {
             Ok(Some(detail)) => {
                 let (system_deploy_error, errored) = deploy_failure(&detail);
+                // The observer omits transfers until it has a block report.
+                // An absent report can still hide a vault rejection.
+                let known = errored
+                    || system_deploy_error.is_some()
+                    || (detail["errored"] == false
+                        && detail["transfers"].as_array().is_some_and(|transfers| {
+                            transfers.iter().all(|transfer| transfer["success"] == true)
+                        }));
                 DeployDetail {
                     system_deploy_error,
                     errored,
-                    known: true,
+                    known,
                 }
             }
-            Ok(None) => DeployDetail {
-                system_deploy_error: None,
-                errored: false,
-                known: false,
-            },
+            Ok(None) => DeployDetail::default(),
             Err(e) => {
                 warn!("FAUCET: Failed to fetch deploy detail for {}: {}", id, e);
-                DeployDetail {
-                    system_deploy_error: None,
-                    errored: false,
-                    known: false,
-                }
+                DeployDetail::default()
             }
         }
     }
@@ -1910,7 +1987,7 @@ mod claim_tests {
                 if uri.path().starts_with("/api/deploy-finalization-status/") {
                     Json(finalization)
                 } else {
-                    Json(serde_json::json!({"errored": false}))
+                    Json(serde_json::json!({"errored": false, "transfers": []}))
                 }
             }
         });
@@ -1926,6 +2003,155 @@ mod claim_tests {
         config.deploy_max_wait_sec = 2;
         config.alerts_enabled = false;
         config
+    }
+
+    async fn assert_deploy_responses(observer: Router, expected: &[serde_json::Value]) {
+        let (port, observer) = serve(observer).await;
+        let mut config = deploy_status_config(port);
+        let root = std::env::temp_dir().join(format!("faucet-status-{}", uuid::Uuid::new_v4()));
+        config.claims_directory = root.clone();
+        config.private_key = Some(crate::config::Secret::new("01".repeat(32)));
+        let application = crate::Application::build(config).await.unwrap();
+        let (port, faucet) = serve(application.router().clone()).await;
+        let url = format!("http://127.0.0.1:{port}/deploy/{}", "ab".repeat(64));
+        let client = reqwest::Client::new();
+        for expected_body in expected {
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                &response.json::<serde_json::Value>().await.unwrap(),
+                expected_body
+            );
+        }
+        faucet.abort();
+        observer.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_detail_returns_finality_without_caching_a_success() {
+        use serde_json::json;
+
+        let details = Arc::new(AtomicUsize::new(0));
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let details = details.clone();
+            async move {
+                if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    return Json(json!({
+                        "state": "Finalized", "rejection_count": 0, "latest_block_hash": "cd".repeat(32)
+                    }));
+                }
+                if details.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Json(json!({"transfers": [{"success": false, "failReason": "Vault rejected"}]}))
+            }
+        });
+        assert_deploy_responses(
+            observer,
+            &[
+                json!({"status": "FinalizedPendingDetails"}),
+                json!({"status": "DeployError", "msg": "Vault rejected"}),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stalled_status_retry_returns_the_previous_pending_result() {
+        use serde_json::json;
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let requests = checks.clone();
+        let observer = Router::new().fallback(move |uri: axum::http::Uri| {
+            let requests = requests.clone();
+            async move {
+                if !uri.path().starts_with("/api/deploy-finalization-status/") {
+                    return Json(json!({"errored": false}));
+                }
+                if requests.fetch_add(1, Ordering::SeqCst) > 0 {
+                    std::future::pending::<()>().await;
+                }
+                Json(json!({"state": "Pending", "rejection_count": 0}))
+            }
+        });
+        assert_deploy_responses(observer, &[json!({"status": "Deploying"})]).await;
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn validator_finality_is_provisional_until_the_observer_has_the_transfer_report() {
+        use serde_json::json;
+
+        let mut validator = validator_status();
+        validator["isValidator"] = json!(true);
+        validator["isReadOnly"] = json!(false);
+        validator["isReady"] = json!(true);
+        let finalized = json!({
+            "state": "Finalized", "rejection_count": 0, "latest_block_hash": "ab".repeat(32)
+        });
+        let receipt = finalized.clone();
+        let identity = Arc::new(Mutex::new(validator));
+        let current = identity.clone();
+        let (port, queue) = serve(Router::new().fallback(move |uri: axum::http::Uri| {
+            let response = if uri.path() == "/api/status" {
+                current.lock().unwrap().clone()
+            } else {
+                receipt.clone()
+            };
+            async move { Json(response) }
+        }))
+        .await;
+        let stage = Arc::new(AtomicUsize::new(0));
+        let observed = stage.clone();
+        let (observer_port, observer) =
+            serve(Router::new().fallback(move |uri: axum::http::Uri| {
+                let stage = observed.load(Ordering::SeqCst);
+                let response = if uri.path() == "/api/status" {
+                    validator_status()
+                } else if uri.path().starts_with("/api/deploy-finalization-status/") {
+                    if stage == 0 {
+                        json!({"state": "Pending", "rejection_count": 0})
+                    } else {
+                        finalized.clone()
+                    }
+                } else if stage == 1 {
+                    json!({"errored": false})
+                } else if stage == 2 {
+                    json!({"errored": false, "transfers": [{"success": null}]})
+                } else {
+                    json!({"errored": false, "transfers": [{"success": true}]})
+                };
+                async move { Json(response) }
+            }))
+            .await;
+        let mut config = deploy_status_config(observer_port);
+        config.deploy_max_wait_sec = 1;
+        config.node_sockets = vec![NodeSocket {
+            host: "127.0.0.1".into(),
+            grpc_port: port,
+            http_port: port,
+        }];
+        let node = test_service(config);
+        let id = "ab".repeat(64);
+
+        identity.lock().unwrap()["networkId"] = json!("another-chain");
+        let pending = node.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(pending.finalization.state, "Pending");
+        identity.lock().unwrap()["networkId"] = json!("test-chain");
+        assert!(node
+            .queue_status(&id, QueueCheck::RejectionsOnly)
+            .await
+            .is_none());
+        for step in 0..=3 {
+            stage.store(step, Ordering::SeqCst);
+            let result = node.get_deploy_info(id.clone()).await.unwrap();
+            assert_eq!(result.finalization.state, "Finalized");
+            assert_eq!(result.detail_known, step == 3);
+            assert_eq!(node.cached_deploy_info(&id).is_some(), step == 3);
+        }
+        queue.abort();
+        observer.abort();
     }
 
     #[tokio::test]

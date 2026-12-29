@@ -7,6 +7,7 @@ use crate::{
         request_id::RequestIdLayer,
         transfer_limits::{limit_transfer_ip, TransferRateLimits},
     },
+    services::node_cli::DEPLOY_POLL_BUDGET,
     AppState,
 };
 use axum::http::{
@@ -75,7 +76,7 @@ pub fn create_router(state: AppState) -> Router {
                 .options(preflight)
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,
-                    Duration::from_secs(7),
+                    DEPLOY_POLL_BUDGET + Duration::from_secs(1),
                 )),
         )
         .route("/balance/{address}", balance)

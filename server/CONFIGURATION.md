@@ -344,8 +344,9 @@ DEPLOY_MAX_WAIT_SEC=6
 **Default:** 6
 
 **Purpose:** Sets the polling budget together with `DEPLOY_CHECK_INTERVAL_SEC`.
-It is not a wall-clock deadline: node requests add latency, and the `/deploy`
-route has an independent seven-second timeout.
+Node requests and waits between attempts share a six-second budget for
+execution details and refreshes. The route has a seven-second timeout for
+the whole request. A slow observer can reduce the number of attempts.
 
 **Calculation:** Maximum attempts = `max(1, DEPLOY_MAX_WAIT_SEC / DEPLOY_CHECK_INTERVAL_SEC)` using integer division.
 

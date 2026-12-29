@@ -1,199 +1,65 @@
 import LoaderWithLabel from "@components/LoaderWithLabel";
-import ValidationMessagesList from "@components/ValidationMessagesList";
-import { ReactElement, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactElement, useEffect, useState } from "react";
 import { useFaucetTransactions } from "@context/FaucetTransactionsContext";
-import { getTransactionStatus } from "@api/index";
-import { isErrorStatus } from "@utils/methods";
-import {
-    MINUTES_TO_MS_MULTIPLIER,
-    POLL_INTERVAL_SEC,
-    DeployStatuses,
-    MAX_POLL_MS,
-} from "@utils/constants";
+import { pollDeployStatus, type StatusCheck } from "@api/deploy";
+import { BASE_URL } from "@utils/config";
+import { MAX_POLL_MS, POLL_INTERVAL_SEC } from "@utils/constants";
 import "./style.css";
 
-const TransactionStatusChecker = (): ReactElement => {
-    const { lastTransactionHash, pollGeneration, finishTransactionPolling } =
+const TransactionStatusChecker = (): ReactElement | null => {
+    const { lastTransactionHash, pollGeneration, startTransactionPolling, finishTransactionPolling } =
         useFaucetTransactions();
-
-    const [validationMessages, setValidationMessages] = useState<string[]>([]);
-    const [countdown, setCountdown] = useState(POLL_INTERVAL_SEC);
-    const [status, setStatus] = useState<string | null>(null);
-    const [isLoading, setIsLoading] = useState(false);
-
-    const pollIntervalRef = useRef<number | null>(null);
-    const countdownRef = useRef<number | null>(null);
-    const startTimeRef = useRef<number | null>(null);
-    const inFlightRef = useRef<number | null>(null);
-    const activePollRef = useRef<number | null>(null);
-    const mountedRef = useRef(true);
-
-    const clearTimers = (): void => {
-        if (pollIntervalRef.current !== null) {
-            clearInterval(pollIntervalRef.current);
-
-            pollIntervalRef.current = null;
-        }
-
-        if (countdownRef.current !== null) {
-            clearInterval(countdownRef.current);
-
-            countdownRef.current = null;
-        }
-    };
-
-    const reset = useCallback((hard = false): void => {
-        clearTimers();
-        setCountdown(POLL_INTERVAL_SEC);
-
-        if (hard) {
-            setStatus(null);
-            setValidationMessages([]);
-        }
-
-        startTimeRef.current = null;
-    }, []);
-
-    const stopWithMessage = useCallback((message?: string): void => {
-        clearTimers();
-
-        if (message) setValidationMessages([message]);
-        finishTransactionPolling(pollGeneration, "retryable");
-    }, [pollGeneration, finishTransactionPolling]);
-
-    const pollStatus = useCallback(async () => {
-        if (!lastTransactionHash || inFlightRef.current === pollGeneration) {
-            return;
-        }
-
-        inFlightRef.current = pollGeneration;
-
-        setIsLoading(true);
-        setValidationMessages([]);
-
-        try {
-            const { status, msg: errorMessage } = await getTransactionStatus(
-                lastTransactionHash
-            );
-
-            if (!mountedRef.current || activePollRef.current !== pollGeneration) {
-                return;
-            }
-
-            const nextStatus = status ?? DeployStatuses.UNKNOWN;
-
-            setStatus(nextStatus);
-            setValidationMessages(errorMessage ? [errorMessage] : []);
-
-            if (isErrorStatus(nextStatus)) {
-                stopWithMessage(
-                    errorMessage ||
-                        "Polling stopped due to error status returned by node."
-                );
-            }
-
-            if (status === DeployStatuses.FINALIZED) {
-                clearTimers();
-                finishTransactionPolling(pollGeneration, "finalized");
-            }
-        } catch (error) {
-            console.error(error);
-
-            if (!mountedRef.current || activePollRef.current !== pollGeneration) {
-                return;
-            }
-
-            setStatus("Error fetching status");
-            stopWithMessage(
-                "Polling stopped: network or server error while fetching status."
-            );
-        } finally {
-            if (inFlightRef.current === pollGeneration) {
-                inFlightRef.current = null;
-            }
-            if (mountedRef.current && activePollRef.current === pollGeneration) {
-                setIsLoading(false);
-            }
-        }
-    }, [lastTransactionHash, pollGeneration, stopWithMessage, finishTransactionPolling]);
+    const [check, setCheck] = useState<StatusCheck | null>(null);
+    const [now, setNow] = useState(Date.now);
 
     useEffect(() => {
-        mountedRef.current = true;
+        if (!lastTransactionHash) return;
+        return pollDeployStatus(
+            `${BASE_URL}/deploy/${encodeURIComponent(lastTransactionHash)}`,
+            POLL_INTERVAL_SEC * 1000,
+            MAX_POLL_MS,
+            (result) => {
+                setCheck(result);
+                setNow(Date.now());
+                if (result.kind === "finalized" || result.kind === "failed") {
+                    finishTransactionPolling(
+                        pollGeneration,
+                        result.kind === "finalized" ? "finalized" : "retryable",
+                    );
+                }
+            },
+        );
+    }, [lastTransactionHash, pollGeneration, finishTransactionPolling]);
 
-        return () => {
-            mountedRef.current = false;
-
-            clearTimers();
-        };
-    }, []);
-
+    const retryAt = check?.kind === "waiting" ? check.retryAt : null;
     useEffect(() => {
-        activePollRef.current = pollGeneration;
-        if (!lastTransactionHash) {
-            reset(true);
-            return;
-        }
+        if (!retryAt) return;
+        const timer = window.setInterval(() => setNow(Date.now()), 1000);
+        return () => window.clearInterval(timer);
+    }, [retryAt]);
 
-        reset();
+    if (!lastTransactionHash) return null;
+    if (!check) return <LoaderWithLabel label="Checking status…" />;
 
-        startTimeRef.current = Date.now();
-
-        void pollStatus();
-
-        setCountdown(POLL_INTERVAL_SEC);
-
-        pollIntervalRef.current = window.setInterval(() => {
-            if (
-                startTimeRef.current &&
-                Date.now() - startTimeRef.current >= MAX_POLL_MS
-            ) {
-                stopWithMessage(
-                    `Polling stopped after ${
-                        MAX_POLL_MS / MINUTES_TO_MS_MULTIPLIER
-                    } minutes.`
-                );
-
-                return;
-            }
-
-            void pollStatus();
-            setCountdown(POLL_INTERVAL_SEC);
-        }, POLL_INTERVAL_SEC * 1000);
-
-        countdownRef.current = window.setInterval(() => {
-            setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-        }, 1000);
-
-        return () => {
-            activePollRef.current = null;
-            reset();
-        };
-    }, [lastTransactionHash, pollGeneration, pollStatus, reset, stopWithMessage]);
-
-    if (!lastTransactionHash) {
-        return <div />;
-    }
-
+    const seconds = retryAt === null ? null : Math.ceil((retryAt - now) / 1000);
     return (
         <div className="status-checker-container">
-            <div className="status-checker">
-                {isLoading ? (
-                    <LoaderWithLabel
-                        label="Checking status…"
-                        aria-busy="true"
-                    />
-                ) : (
-                    <>
-                        <div className={status ?? ""}>
-                            <strong>Status:</strong> {status ?? "—"}
-                        </div>
-                        {lastTransactionHash && !!pollIntervalRef.current && (
-                            <div>Next check in: {countdown} sec</div>
-                        )}
-                    </>
+            <div role="status" data-state={check.kind}>
+                <div>
+                    <strong>Status:</strong> {check.status}
+                </div>
+                {check.kind !== "finalized" && check.message && (
+                    <div>{check.message}</div>
                 )}
             </div>
-            <ValidationMessagesList validationMessages={validationMessages} />
+            {seconds !== null && (
+                <div>{seconds > 0 ? `Next check in ${seconds} sec` : "Checking status…"}</div>
+            )}
+            {check.kind === "stopped" && (
+                <button type="button" onClick={() => startTransactionPolling(lastTransactionHash)}>
+                    CHECK AGAIN
+                </button>
+            )}
         </div>
     );
 };

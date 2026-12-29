@@ -27,6 +27,8 @@ fn to_status_response(info: &DeployInfo) -> DeployStatusResponse {
     }
 
     let (status, msg) = match info.finalization.state.as_str() {
+        // Older clients also keep polling until they see an exact Finalized.
+        "Finalized" if !info.detail_known => ("FinalizedPendingDetails", None),
         "Finalized" => ("Finalized", None),
         "Failed" => ("DeployError", Some("Deploy execution failed".to_string())),
         "Expired" => ("DeployError", Some("Deploy expired".to_string())),
@@ -102,6 +104,7 @@ mod tests {
             },
             system_deploy_error: None,
             errored: false,
+            detail_known: true,
         }
     }
 
