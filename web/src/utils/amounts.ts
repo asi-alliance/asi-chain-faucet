@@ -35,8 +35,9 @@ export function formatAtomic(value: unknown, decimals: number): string {
     return `${raw / scale}${decimals && fraction ? `.${fraction}` : ""}`;
 }
 
-export function isEligible(value: unknown, ceiling: bigint): boolean {
-    return parseAtomic(value) < ceiling;
+export function isEligible(value: unknown, ceiling: bigint, payout?: bigint): boolean {
+    const balance = parseAtomic(value);
+    return payout === undefined ? balance < ceiling : balance + payout <= ceiling;
 }
 
 // Display at most four fractional digits; eligibility always uses the exact amount.

@@ -17,6 +17,10 @@ use std::{
 const CLAIM_RESUBMISSION_DELAY: Duration = Duration::from_secs(30);
 
 pub(crate) trait ClaimNode {
+    /// Protocol 7 holds unresolved payments and caps the post-claim balance.
+    fn native_claim_cooldown(&self) -> Option<Duration> {
+        None
+    }
     /// With a block, require current finalized state at or beyond its inclusion.
     async fn balance(&self, address: &str, block: Option<&str>) -> Result<String>;
     async fn prepare(&self, address: &str) -> Result<Vec<u8>>;
@@ -36,6 +40,8 @@ pub(crate) enum ClaimStatus {
 pub enum ClaimError {
     Busy,
     Ineligible,
+    AboveCeiling,
+    Cooldown(Duration),
     Unavailable(anyhow::Error),
     WaitingForFreshDeploy {
         deploy_id: String,
@@ -471,6 +477,13 @@ impl ClaimStore {
                             );
                         }
                     }
+                    if node.native_claim_cooldown().is_some()
+                        && matches!(history, SubmissionHistory::PossiblyAccepted)
+                    {
+                        // Ordering can precede settlement by many heights. Never replay a
+                        // native payment after a lost reply or an inconclusive receipt.
+                        return Ok(reservation.deploy_id);
+                    }
                     if let Some(refresh) = refresh {
                         if let Ok(remaining) = refresh.after.duration_since(SystemTime::now()) {
                             return Err(ClaimError::WaitingForFreshDeploy {
@@ -500,6 +513,18 @@ impl ClaimStore {
                     }
                 }
                 ClaimStatus::Finalized(block) => {
+                    if let Some(cooldown) = node.native_claim_cooldown() {
+                        let start = reservation
+                            .reserved_at
+                            .or(journal_modified)
+                            .context("Missing claim timestamp")?;
+                        let until = start
+                            .checked_add(cooldown)
+                            .context("Invalid claim cooldown")?;
+                        if let Ok(remaining) = until.duration_since(SystemTime::now()) {
+                            return Err(ClaimError::Cooldown(remaining));
+                        }
+                    }
                     // Read finalized state at or beyond the canonical inclusion. An observer
                     // lagging finalization must never reopen the old eligibility window.
                     finalized_balance = Some(node.balance(address, Some(&block)).await?);
@@ -513,7 +538,13 @@ impl ClaimStore {
             Some(balance) => balance,
             None => node.balance(address, None).await?,
         };
-        if !crate::config::is_eligible(&balance, ceiling)? {
+        if node.native_claim_cooldown().is_some() {
+            if node_cli::vault::parse_amount(&balance).map_err(anyhow::Error::from)? + amount
+                > *ceiling
+            {
+                return Err(ClaimError::AboveCeiling);
+            }
+        } else if !crate::config::is_eligible(&balance, ceiling)? {
             return Err(ClaimError::Ineligible);
         }
         let signed = node.prepare(address).await?;
@@ -577,6 +608,7 @@ mod tests {
     use tokio::sync::Notify;
 
     struct FakeNode {
+        native: bool,
         balance: Mutex<String>,
         finalized_balance: Mutex<String>,
         state: Mutex<String>,
@@ -593,6 +625,7 @@ mod tests {
     impl FakeNode {
         fn new() -> Self {
             Self {
+                native: false,
                 balance: Mutex::new("0".into()),
                 finalized_balance: Mutex::new("10".into()),
                 state: Mutex::new("Pending".into()),
@@ -609,6 +642,9 @@ mod tests {
         }
     }
     impl ClaimNode for FakeNode {
+        fn native_claim_cooldown(&self) -> Option<Duration> {
+            self.native.then(|| Duration::from_secs(86400))
+        }
         async fn balance(&self, _: &str, block: Option<&str>) -> Result<String> {
             anyhow::ensure!(
                 !self.unavailable.load(Ordering::SeqCst),
@@ -711,6 +747,59 @@ mod tests {
     }
     fn amount() -> BigUint {
         BigUint::from(10u32)
+    }
+
+    #[tokio::test]
+    async fn native_claim_ceiling_cooldown_and_no_retry_survive_reopening() {
+        let directory = Directory::new();
+        let store = directory.store("native").await;
+        let mut node = FakeNode::new();
+        node.native = true;
+        let cap = BigUint::from(500u32);
+        let payout = BigUint::from(100u32);
+        *node.balance.lock().unwrap() = "401".into();
+        assert!(matches!(
+            store.claim(&node, "recipient", &payout, &cap).await,
+            Err(ClaimError::AboveCeiling)
+        ));
+        *node.balance.lock().unwrap() = "400".into();
+        let first = store
+            .claim(&node, "recipient", &payout, &cap)
+            .await
+            .unwrap();
+        let path = store.directory.join("recipient.json");
+        allow_resubmission(&path);
+        let reopened = directory.store("native").await;
+        assert_eq!(
+            reopened
+                .claim(&node, "recipient", &payout, &cap)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(node.sent.lock().unwrap().len(), 1);
+        *node.state.lock().unwrap() = "Finalized".into();
+        assert!(matches!(
+            reopened.claim(&node, "recipient", &payout, &cap).await,
+            Err(ClaimError::Cooldown(_))
+        ));
+        let mut r: Reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        r.reserved_at = Some(SystemTime::now() - Duration::from_secs(86401));
+        fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+        *node.finalized_balance.lock().unwrap() = "500".into();
+        assert!(matches!(
+            reopened.claim(&node, "recipient", &payout, &cap).await,
+            Err(ClaimError::AboveCeiling)
+        ));
+        *node.finalized_balance.lock().unwrap() = "400".into();
+        assert_ne!(
+            reopened
+                .claim(&node, "recipient", &payout, &cap)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(node.sent.lock().unwrap().len(), 2);
     }
 
     fn allow_resubmission(path: &Path) {

@@ -33,12 +33,17 @@ async fn preflight() -> impl IntoResponse {
 async fn monetary_config(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
+    let mut policy = serde_json::json!({
         "eligibility_policy": "strict_pre_claim_threshold",
         "native_token_decimals": state.config.native_token_decimals,
         "faucet_amount": state.config.faucet_amount.to_string(),
         "eligibility_ceiling": state.config.faucet_max_balance.to_string(),
-    }))
+    });
+    if state.config.protocol_version == 7 {
+        policy["eligibility_policy"] = "post_claim_ceiling".into();
+        policy["claim_cooldown_sec"] = state.config.claim_cooldown_sec.into();
+    }
+    axum::Json(policy)
 }
 
 pub fn create_router(state: AppState) -> Router {

@@ -5,7 +5,12 @@ async function fetchMonetaryConfig() {
     const response = await fetch(`${BASE_URL}/config`);
     if (!response.ok) throw new Error("Faucet amount configuration is unavailable");
     const config = await response.json();
+    const postClaim = config.eligibility_policy === "post_claim_ceiling";
+    const cooldown = postClaim ? config.claim_cooldown_sec : 0;
+    if (!Number.isSafeInteger(cooldown) || cooldown < 0) throw new Error("Invalid claim cooldown");
     return {
+        postClaim,
+        cooldown: cooldown as number,
         decimals: validateDecimals(config.native_token_decimals),
         amount: parseAtomic(config.faucet_amount),
         ceiling: parseAtomic(config.eligibility_ceiling),

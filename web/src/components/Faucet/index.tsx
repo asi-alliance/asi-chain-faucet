@@ -19,7 +19,7 @@ export interface IFaucetProps {
 }
 
 type BalancePreview =
-    | { kind: "ready"; balance: string; ceiling: string; amount: string; eligible: boolean }
+    | { kind: "ready"; balance: string; ceiling: string; amount: string; eligible: boolean; postClaim: boolean; cooldown: number }
     | { kind: "unavailable"; message: string; retryAt: number; retryAfterSeconds: number }
     | { kind: "error"; message: string };
 
@@ -60,7 +60,9 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                     balance: formatDisplayAtomic(balance, config.decimals),
                     ceiling: formatDisplayAtomic(config.ceiling.toString(), config.decimals),
                     amount: formatDisplayAtomic(config.amount.toString(), config.decimals),
-                    eligible: isEligible(balance, config.ceiling),
+                    eligible: isEligible(balance, config.ceiling, config.postClaim ? config.amount : undefined),
+                    postClaim: config.postClaim,
+                    cooldown: config.cooldown,
                 };
             } catch (error) {
                 if (controller.signal.aborted) return;
@@ -148,7 +150,9 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
 
     const messages = [];
     if (preview.kind === "ready" && !preview.eligible) {
-        messages.push(`Your balance must be below ${preview.ceiling} ASI to claim tokens.`);
+        messages.push(preview.postClaim
+            ? `This payout would take your balance above ${preview.ceiling} ASI.`
+            : `Your balance must be below ${preview.ceiling} ASI to claim tokens.`);
     } else if (preview.kind === "error") {
         messages.push(preview.message);
     }
@@ -168,8 +172,15 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                         )}
                         <div className="faucet-initiator">
                             {preview.kind === "ready" ? (
-                                <p>Receive {preview.amount} ASI when your balance is below {preview.ceiling} ASI.
-                                    One claim at a time; retries resume a pending claim.</p>
+                                preview.postClaim ? (
+                                    <p>Claim {preview.amount} ASI once every {preview.cooldown % 3600 === 0
+                                        ? `${preview.cooldown / 3600} hours`
+                                        : `${preview.cooldown} seconds`} per address.
+                                        Your balance after the claim can be at most {preview.ceiling} ASI.</p>
+                                ) : (
+                                    <p>Receive {preview.amount} ASI when your balance is below {preview.ceiling} ASI.
+                                        One claim at a time per address.</p>
+                                )
                             ) : preview.kind === "unavailable" && (
                                 <>
                                     <p role="status">

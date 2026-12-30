@@ -33,6 +33,9 @@ impl fmt::Debug for Secret {
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub protocol_version: u8,
+    pub genesis_hash: Option<String>,
+    pub claim_cooldown_sec: u64,
     pub faucet_amount: num_bigint::BigUint,
     pub faucet_max_balance: num_bigint::BigUint,
     pub native_token_decimals: u32,
@@ -104,6 +107,13 @@ impl AppConfig {
         )?;
 
         Ok(Self {
+            protocol_version: env::var("FAUCET_PROTOCOL_VERSION")
+                .unwrap_or_else(|_| "1".into())
+                .parse()?,
+            genesis_hash: Self::parse_env_non_empty("FAUCET_GENESIS_HASH"),
+            claim_cooldown_sec: env::var("FAUCET_CLAIM_COOLDOWN_SEC")
+                .unwrap_or_else(|_| "86400".into())
+                .parse()?,
             faucet_amount,
             faucet_max_balance,
             native_token_decimals,
@@ -242,6 +252,39 @@ impl AppConfig {
             self.private_key.is_some(),
             "PRIVATE_KEY environment variable is required"
         );
+        anyhow::ensure!(
+            matches!(self.protocol_version, 1 | 7),
+            "FAUCET_PROTOCOL_VERSION must be 1 or 7"
+        );
+        if self.protocol_version == 7 {
+            anyhow::ensure!(
+                self.node_sockets.len() == 1,
+                "Protocol 7 requires one HTTP validator"
+            );
+            let validator = &self.node_sockets[0];
+            validate_node_endpoint(
+                "NODE_HOSTS",
+                &validator.host,
+                "NODE_HTTP_PORTS",
+                validator.http_port,
+            )?;
+            anyhow::ensure!(
+                self.expected_shard_id.is_some()
+                    && self.network_id != "default"
+                    && !self.network_id.trim().is_empty(),
+                "Protocol 7 requires FAUCET_NETWORK_ID and FAUCET_SHARD_ID"
+            );
+            anyhow::ensure!(
+                self.genesis_hash
+                    .as_ref()
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())),
+                "Protocol 7 requires FAUCET_GENESIS_HASH"
+            );
+            anyhow::ensure!(
+                self.claim_cooldown_sec > 0,
+                "FAUCET_CLAIM_COOLDOWN_SEC must be positive"
+            );
+        }
         self.validate_observer_endpoints()?;
         validate_faucet_amounts(&self.faucet_amount, &self.faucet_max_balance)?;
         anyhow::ensure!(
