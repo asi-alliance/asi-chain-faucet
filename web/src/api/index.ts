@@ -2,7 +2,7 @@ import { BASE_URL } from "@utils/config";
 import { parseAtomic, validateDecimals } from "@utils/amounts";
 
 async function fetchMonetaryConfig() {
-    const response = await fetch(`${BASE_URL}/config`);
+    const response = await fetch(`${BASE_URL}/config`, { credentials: "same-origin" });
     if (!response.ok) throw new Error("Faucet amount configuration is unavailable");
     const config = await response.json();
     const postClaim = config.eligibility_policy === "post_claim_ceiling";
@@ -50,7 +50,7 @@ export const getBalance = async (walletAddress: string, signal?: AbortSignal): P
     const response = await fetch(`${BASE_URL}/balance/${encodeURIComponent(walletAddress)}`, {
         method: "GET",
         mode: "cors",
-        credentials: "omit",
+        credentials: "same-origin",
         headers: { Accept: "application/json" },
         signal,
     });
@@ -80,7 +80,7 @@ export const faucetTokens = async (walletAddress: string): Promise<string> => {
     const response = await fetch(`${BASE_URL}/transfer`, {
         method: "POST",
         mode: "cors",
-        credentials: "omit",
+        credentials: "same-origin",
         headers: {
             "Content-Type": "application/json",
             Accept: "application/json",
@@ -108,7 +108,7 @@ export const getTransactionStatus = async (
     const response = await fetch(`${BASE_URL}/deploy/${deployId}`, {
         method: "GET",
         mode: "cors",
-        credentials: "omit",
+        credentials: "same-origin",
         headers: { Accept: "application/json" },
     });
 
