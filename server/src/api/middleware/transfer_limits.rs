@@ -44,6 +44,7 @@ impl TransferAdmission {
             .lock()
             .unwrap()
             .admit(address.to_owned(), Instant::now())
+            .map(|ready_at| ready_at.max(self.ip_ready_at))
             .map_err(|retry_at| {
                 rate_limited(
                     "recipient_rate_limited",
@@ -217,6 +218,17 @@ impl<K: Clone + Eq + Hash> Cooldown<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_recipient_keeps_a_longer_ip_deadline_for_retry_hints() {
+        let ip = Duration::from_secs(60);
+        let admission = TransferAdmission {
+            limits: Arc::new(TransferRateLimits::new(ip, Duration::from_secs(5))),
+            ip_ready_at: Instant::now() + ip,
+        };
+        let retry_at = admission.check_recipient("a").unwrap();
+        assert_eq!(retry_at, admission.ip_ready_at);
+    }
 
     #[test]
     fn transfer_keys_have_independent_configured_deadlines() {
