@@ -17,7 +17,7 @@ use std::{
 use tokio::sync::oneshot;
 use tracing::warn;
 
-const BALANCE_TTL: Duration = Duration::from_secs(60);
+const MAX_BALANCE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHED_BALANCES: usize = 4096;
 const MAX_WAITERS: usize = 32;
 const BUSY_RETRY_AFTER_SECONDS: &str = "3";
@@ -91,6 +91,7 @@ impl BalanceReadState {
         &mut self,
         result: &BalanceResult,
         now: Instant,
+        cooldown: Duration,
     ) -> Vec<oneshot::Sender<BalanceResult>> {
         let active = self
             .active
@@ -106,7 +107,7 @@ impl BalanceReadState {
                 active.address,
                 CachedBalance {
                     balance: balance.clone(),
-                    expires_at: now + BALANCE_TTL,
+                    expires_at: now + cooldown.min(MAX_BALANCE_TTL),
                 },
             );
         }
@@ -163,7 +164,11 @@ pub(crate) async fn balance_handler(
                     .map_err(|error| {
                         warn!(%error, "Public balance read failed");
                     });
-                let waiters = reads.0.lock().unwrap().complete(&result, Instant::now());
+                let waiters = reads.0.lock().unwrap().complete(
+                    &result,
+                    Instant::now(),
+                    state.config.cooldowns.balance_ip,
+                );
                 for waiter in waiters {
                     let _ = waiter.send(result.clone());
                 }
@@ -195,14 +200,27 @@ mod tests {
         };
         assert!(matches!(state.admit("b", now), BalanceRead::Busy));
         let result = Ok("10".into());
-        for waiter in state.complete(&result, now) {
+        for waiter in state.complete(&result, now, Duration::from_secs(120)) {
             waiter.send(result.clone()).unwrap();
         }
         assert_eq!(first.try_recv(), Ok(Ok("10".into())));
         assert_eq!(second.try_recv(), Ok(Ok("10".into())));
         assert!(matches!(state.admit("a", now), BalanceRead::Cached(value) if value == "10"));
         assert!(matches!(
-            state.admit("a", now + BALANCE_TTL),
+            state.admit("a", now + MAX_BALANCE_TTL),
+            BalanceRead::Start(_)
+        ));
+    }
+
+    #[test]
+    fn shorter_cooldown_expires_the_cached_preview_sooner() {
+        let mut state = BalanceReadState::default();
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(10);
+        assert!(matches!(state.admit("a", now), BalanceRead::Start(_)));
+        state.complete(&Ok("10".into()), now, cooldown);
+        assert!(matches!(
+            state.admit("a", now + cooldown),
             BalanceRead::Start(_)
         ));
     }
@@ -224,7 +242,7 @@ mod tests {
         drop(first);
         assert!(matches!(state.admit("a", now), BalanceRead::Join(_)));
         drop(waiters);
-        state.complete(&Err(()), now);
+        state.complete(&Err(()), now, MAX_BALANCE_TTL);
         assert!(matches!(state.admit("a", now), BalanceRead::Start(_)));
     }
 
@@ -237,7 +255,7 @@ mod tests {
                 state.admit(&index.to_string(), now),
                 BalanceRead::Start(_)
             ));
-            state.complete(&Ok(index.to_string()), now);
+            state.complete(&Ok(index.to_string()), now, MAX_BALANCE_TTL);
         }
         assert_eq!(state.balances.len(), MAX_CACHED_BALANCES);
         assert!(!state.balances.contains_key("0"));

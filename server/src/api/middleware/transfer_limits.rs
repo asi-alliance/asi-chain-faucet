@@ -15,8 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const IP_INTERVAL: Duration = Duration::from_secs(15);
-const RECIPIENT_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const MAX_KEYS_PER_LIMIT: usize = 16_384;
 
 pub(crate) struct TransferRateLimits {
@@ -25,10 +23,10 @@ pub(crate) struct TransferRateLimits {
 }
 
 impl TransferRateLimits {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(ip: Duration, recipient: Duration) -> Self {
         Self {
-            ips: Mutex::new(Cooldown::new(IP_INTERVAL, MAX_KEYS_PER_LIMIT)),
-            recipients: Mutex::new(Cooldown::new(RECIPIENT_INTERVAL, MAX_KEYS_PER_LIMIT)),
+            ips: Mutex::new(Cooldown::new(ip, MAX_KEYS_PER_LIMIT)),
+            recipients: Mutex::new(Cooldown::new(recipient, MAX_KEYS_PER_LIMIT)),
         }
     }
 }
@@ -46,6 +44,7 @@ impl TransferAdmission {
             .lock()
             .unwrap()
             .admit(address.to_owned(), Instant::now())
+            .map(|ready_at| ready_at.max(self.ip_ready_at))
             .map_err(|retry_at| {
                 rate_limited(
                     "recipient_rate_limited",
@@ -221,7 +220,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admitted_recipient_keeps_a_longer_ip_deadline_for_retry_hints() {
+        let ip = Duration::from_secs(60);
+        let admission = TransferAdmission {
+            limits: Arc::new(TransferRateLimits::new(ip, Duration::from_secs(5))),
+            ip_ready_at: Instant::now() + ip,
+        };
+        let retry_at = admission.check_recipient("a").unwrap();
+        assert_eq!(retry_at, admission.ip_ready_at);
+    }
+
+    #[test]
+    fn transfer_keys_have_independent_configured_deadlines() {
+        let ip = Duration::from_secs(5);
+        let recipient = Duration::from_secs(10);
+        let limits = TransferRateLimits::new(ip, recipient);
+        let now = Instant::now();
+        let mut ips = limits.ips.lock().unwrap();
+        let mut recipients = limits.recipients.lock().unwrap();
+        let peer = "192.0.2.1".parse().unwrap();
+        assert_eq!(ips.admit(peer, now), Ok(now + ip));
+        assert_eq!(recipients.admit("a".into(), now), Ok(now + recipient));
+        assert!(ips.admit(peer, now + ip).is_ok());
+        assert_eq!(recipients.admit("a".into(), now + ip), Err(now + recipient));
+        assert!(recipients.admit("a".into(), now + recipient).is_ok());
+    }
+
+    #[test]
     fn denied_attempts_do_not_extend_the_window_and_new_keys_wait_at_capacity() {
+        const IP_INTERVAL: Duration = Duration::from_secs(15);
         let mut limiter = Cooldown::new(IP_INTERVAL, 2);
         let now = Instant::now();
         let first = now + IP_INTERVAL;
@@ -276,7 +303,7 @@ mod tests {
 
     #[test]
     fn local_backoff_only_extends_an_existing_retry_hint() {
-        let retry_at = Instant::now() + RECIPIENT_INTERVAL;
+        let retry_at = Instant::now() + Duration::from_secs(30);
         let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
         extend_retry_after(&mut response, retry_at);
         assert!(!response.headers().contains_key(header::RETRY_AFTER));

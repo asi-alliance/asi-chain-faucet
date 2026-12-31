@@ -82,10 +82,11 @@ Review `FAUCET_CLAIM_OVERDUE_SEC` (default 1800 seconds) for the pending-claim
 alert threshold. Observer endpoints used for reconciliation must be served
 directly without redirects.
 
-Each process enforces local `POST /transfer` limits (one attempt per client IP
+By default, each process enforces local `POST /transfer` limits (one attempt per client IP
 every 15 seconds and per validated recipient every 30 seconds) and public
 `GET`/`HEAD /balance/{address}` limits (one attempt per client IP every 60
-seconds). Behind a reverse proxy, set `FAUCET_TRUSTED_PROXY_IPS` and
+seconds). See [cooldown settings](CONFIGURATION.md#transfer-rate-limits).
+Behind a reverse proxy, set `FAUCET_TRUSTED_PROXY_IPS` and
 `FAUCET_X_FORWARDED_FOR_HOPS`; malformed forwarded headers return HTTP 400.
 Limits reset on restart and are not shared across processes. Transfer bodies
 are limited to 1 MiB, and transfer recipients must pass base58 vault address

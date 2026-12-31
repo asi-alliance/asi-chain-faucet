@@ -4,9 +4,10 @@ use std::env;
 use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
-use std::num::{NonZeroU64, NonZeroU8};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU8};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) const DEFAULT_CLAIM_OVERDUE_SEC: NonZeroU64 = NonZeroU64::new(1_800).unwrap();
 
@@ -28,6 +29,35 @@ impl Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("***")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestCooldowns {
+    pub transfer_ip: Duration,
+    pub transfer_recipient: Duration,
+    pub balance_ip: Duration,
+}
+
+impl RequestCooldowns {
+    fn load(read: impl Fn(&str) -> Result<String, env::VarError>) -> anyhow::Result<Self> {
+        let seconds = |name: &str, default: u64| -> anyhow::Result<Duration> {
+            match read(name) {
+                Ok(value) => {
+                    let secs = value.trim().parse::<NonZeroU32>().with_context(|| {
+                        format!("{name} must be a positive 32-bit integer in seconds")
+                    })?;
+                    Ok(Duration::from_secs(secs.get().into()))
+                }
+                Err(env::VarError::NotPresent) => Ok(Duration::from_secs(default)),
+                Err(error) => Err(error).with_context(|| format!("Failed to read {name}")),
+            }
+        };
+        Ok(Self {
+            transfer_ip: seconds("FAUCET_TRANSFER_IP_COOLDOWN_SEC", 15)?,
+            transfer_recipient: seconds("FAUCET_TRANSFER_RECIPIENT_COOLDOWN_SEC", 30)?,
+            balance_ip: seconds("FAUCET_BALANCE_IP_COOLDOWN_SEC", 60)?,
+        })
     }
 }
 
@@ -58,6 +88,7 @@ pub struct AppConfig {
     pub server_port: u16,
     pub(crate) trusted_proxy_ips: Vec<IpAddr>,
     pub(crate) forwarded_for_hops: NonZeroU8,
+    pub(crate) cooldowns: RequestCooldowns,
 
     pub deploy_max_wait_sec: u32,
     pub deploy_check_interval_sec: u32,
@@ -127,6 +158,7 @@ impl AppConfig {
             server_port: Self::parse_env_or("SERVER_PORT", 8000),
             trusted_proxy_ips: parse_trusted_proxy_ips(env::var("FAUCET_TRUSTED_PROXY_IPS"))?,
             forwarded_for_hops: parse_forwarded_for_hops(env::var("FAUCET_X_FORWARDED_FOR_HOPS"))?,
+            cooldowns: RequestCooldowns::load(|name| env::var(name))?,
 
             deploy_max_wait_sec: Self::parse_env_or("DEPLOY_MAX_WAIT_SEC", 6),
             deploy_check_interval_sec: Self::parse_env_or("DEPLOY_CHECK_INTERVAL_SEC", 2),
@@ -380,6 +412,37 @@ pub fn is_eligible(balance: &str, ceiling: &num_bigint::BigUint) -> anyhow::Resu
     let raw = node_cli::vault::parse_amount(balance)?;
     anyhow::ensure!(raw.to_string() == balance, "Noncanonical balance");
     Ok(&raw < ceiling)
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn cooldowns_default_independently_and_reject_invalid_values() {
+        let defaults = RequestCooldowns::load(|_| Err(env::VarError::NotPresent)).unwrap();
+        assert_eq!(defaults.transfer_ip.as_secs(), 15);
+        assert_eq!(defaults.transfer_recipient.as_secs(), 30);
+        assert_eq!(defaults.balance_ip.as_secs(), 60);
+
+        let custom = RequestCooldowns::load(|name| match name {
+            "FAUCET_TRANSFER_IP_COOLDOWN_SEC" => Ok("5".into()),
+            "FAUCET_TRANSFER_RECIPIENT_COOLDOWN_SEC" => Ok("10".into()),
+            "FAUCET_BALANCE_IP_COOLDOWN_SEC" => Ok(" 12 ".into()),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert_eq!(custom.transfer_ip.as_secs(), 5);
+        assert_eq!(custom.transfer_recipient.as_secs(), 10);
+        assert_eq!(custom.balance_ip.as_secs(), 12);
+
+        for value in ["", "0", "-1", "1.5", "4294967296"] {
+            let error = RequestCooldowns::load(|_| Ok(value.into())).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("FAUCET_TRANSFER_IP_COOLDOWN_SEC"));
+        }
+    }
 }
 
 #[cfg(test)]

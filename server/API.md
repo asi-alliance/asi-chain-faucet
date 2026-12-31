@@ -66,7 +66,7 @@ The recipient's pre-claim balance must be strictly below the ceiling.
 ### POST /transfer
 
 Submits a test ASI transfer for the recipient after checking claim eligibility
-or retries the recipient's saved deploy. The route admits one attempt per
+or retries the recipient's saved deploy. By default the route admits one attempt per
 client IP every 15 seconds and one per recipient every 30 seconds. Each limit
 applies across changes to the other key. See the [proxy configuration](CONFIGURATION.md#client-ip-behind-a-reverse-proxy)
 for how the server determines the client IP.
@@ -301,8 +301,9 @@ Invalid address format (400 Bad Request):
 }
 ```
 
-Public `GET` and `HEAD` balance requests share a per-client IP limit of one
-request every 60 seconds. Successful balances can be reused for 60 seconds.
+Public `GET` and `HEAD` balance requests share a [per-client IP cooldown](CONFIGURATION.md#public-balance-read-limits)
+of 60 seconds by default. Successful balances can be reused for the shorter
+of the configured interval and 60 seconds.
 The faucet coalesces concurrent reads of the same vault address and bounds
 independent reads to the observer. `OPTIONS` preflights do not consume the limit.
 
