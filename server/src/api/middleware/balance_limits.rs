@@ -13,16 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BALANCE_IP_INTERVAL: Duration = Duration::from_secs(60);
-
 pub(crate) struct BalanceRateLimit(Mutex<Cooldown<IpAddr>>);
 
 impl BalanceRateLimit {
-    pub(crate) fn new() -> Self {
-        Self(Mutex::new(Cooldown::new(
-            BALANCE_IP_INTERVAL,
-            MAX_KEYS_PER_LIMIT,
-        )))
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self(Mutex::new(Cooldown::new(interval, MAX_KEYS_PER_LIMIT)))
     }
 }
 
@@ -58,7 +53,7 @@ mod tests {
 
     #[test]
     fn balance_cooldown_is_per_ip_and_lasts_sixty_seconds() {
-        let limit = BalanceRateLimit::new();
+        let limit = BalanceRateLimit::new(Duration::from_secs(60));
         let mut ips = limit.0.lock().unwrap();
         let first = "192.0.2.1".parse().unwrap();
         let second = "192.0.2.2".parse().unwrap();

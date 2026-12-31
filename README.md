@@ -50,7 +50,7 @@ The ASI Chain Faucet consists of two main components working together to provide
 - **Balance Validation** - Requires the recipient's pre-claim balance to be strictly below the eligibility ceiling
 - **Transaction Tracking** - Monitor the status of token transfers using deploy IDs
 - **Durable Claim Recovery** - Saves each signed deploy before submission, reuses the original deploy ID on retry and reconciles never-observed claims with the observer before releasing a reservation
-- **Rate Limiting** - Per-process transfer admission (one request per client IP every 15 seconds and per recipient every 30 seconds) and public balance read cooldown (one request per client IP every 60 seconds), with `Retry-After` responses and trusted reverse-proxy support
+- **Rate Limiting** - [Configurable cooldowns](server/CONFIGURATION.md#transfer-rate-limits) default to 15 seconds per client IP and 30 seconds per recipient for transfers, and 60 seconds per client IP for balance previews. Limited requests return `Retry-After`.
 - **Address Validation** - Validates ASI vault address format, length, base58 encoding and checksum before processing requests
 - **Multi-Node Support** - Selects a reachable validator for submission; balance and finalization queries use the observer
 - **CORS Enabled** - Full CORS support for cross-origin requests from the web interface

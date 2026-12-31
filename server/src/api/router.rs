@@ -50,7 +50,11 @@ pub fn create_router(state: AppState) -> Router {
         .max_age(Duration::from_secs(60 * 60));
 
     let body_limit = RequestBodyLimitLayer::new(1024 * 1024);
-    let limits = Arc::new(TransferRateLimits::new());
+    let cooldowns = state.config.cooldowns;
+    let limits = Arc::new(TransferRateLimits::new(
+        cooldowns.transfer_ip,
+        cooldowns.transfer_recipient,
+    ));
     // Charge the IP before rejecting an oversized transfer body.
     let transfer = post(transfer_handler)
         .route_layer(body_limit)
@@ -63,7 +67,10 @@ pub fn create_router(state: AppState) -> Router {
         .head(balance_handler)
         .route_layer(Extension(Arc::new(BalanceReads::default())))
         .route_layer(from_fn_with_state(
-            (state.config.clone(), Arc::new(BalanceRateLimit::new())),
+            (
+                state.config.clone(),
+                Arc::new(BalanceRateLimit::new(cooldowns.balance_ip)),
+            ),
             limit_balance_ip,
         ))
         .options(preflight);
@@ -109,6 +116,7 @@ mod tests {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_grpc_host = None;
+        config.cooldowns.balance_ip = Duration::from_secs(10);
         config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
         config.forwarded_for_hops = std::num::NonZeroU8::new(1).unwrap();
         let node = NodeCliService::new(
@@ -148,7 +156,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(response.headers().contains_key(RETRY_AFTER));
+        let retry = response.headers()[RETRY_AFTER].to_str().unwrap();
+        assert!((1..=10).contains(&retry.parse::<u64>().unwrap()));
         let response = request(Method::GET, "/balance/invalid", "198.51.100.2")
             .await
             .unwrap();

@@ -792,7 +792,16 @@ For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Transfer rate limits
 
-Each Faucet process admits one `POST /transfer` every 15 seconds per client IP
+Set cooldowns in whole seconds from 1 to 4,294,967,295. An invalid setting
+stops startup. Omit a setting to keep its default.
+
+| Setting | Default | Scope |
+|---|---|---|
+| `FAUCET_TRANSFER_IP_COOLDOWN_SEC` | 15 | Transfer attempts from one client IP |
+| `FAUCET_TRANSFER_RECIPIENT_COOLDOWN_SEC` | 30 | Transfer attempts for one recipient across all IPs |
+| `FAUCET_BALANCE_IP_COOLDOWN_SEC` | 60 | Public balance requests from one client IP |
+
+By default each Faucet process admits one `POST /transfer` every 15 seconds per client IP
 and one every 30 seconds per valid recipient address. The IP limit applies
 before body size and JSON checks. The recipient limit applies after vault
 address validation and before any claim storage or node operation. Both are
@@ -807,12 +816,13 @@ deploy and its retry deadline remain in the durable claim journal.
 
 ## Public balance read limits
 
-Each Faucet process admits one `GET` or `HEAD /balance/{address}` request per
+By default each Faucet process admits one `GET` or `HEAD /balance/{address}` request per
 client IP every 60 seconds. This limit uses the same trusted-proxy settings as
 transfers and has its own cooldown state. Responses that hit the cooldown
 include HTTP 429 and `Retry-After`.
 
-The process keeps a bounded 60-second cache of successful public balances and
+The process caches successful public balances for the shorter of
+`FAUCET_BALANCE_IP_COOLDOWN_SEC` and 60 seconds. It
 shares in-flight lookups of the same address. It limits independent observer
 reads and reports temporary unavailability with HTTP 503 and `Retry-After`.
 Public reads have a three-second budget and skip capacity retries. An explicit
