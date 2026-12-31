@@ -487,12 +487,23 @@ mod tests {
         )
         .unwrap();
         let id = "a".repeat(140);
+        // The public poller must wait for the payment reply even when the
+        // observer has already finalized the ordering block.
+        let pending = api.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(pending.finalization.state, "Pending");
+        assert!(api.cached_deploy_info(&id).is_none());
         for (i, expected) in ["Pending", "Failed", "Finalized"].into_iter().enumerate() {
             stage.store(i as u8, Ordering::SeqCst);
             let (info, proof) = api.native_outcome(&id).await.unwrap();
             assert_eq!(info.finalization.state, expected);
             assert_eq!(proof.is_some(), i == 2);
         }
+        let paid = api.get_deploy_info(id.clone()).await.unwrap();
+        assert_eq!(paid.finalization.state, "Finalized");
+        assert_eq!(
+            api.cached_deploy_info(&id).unwrap().finalization.state,
+            "Finalized"
+        );
         cfg.genesis_hash = Some("b".repeat(64));
         let wrong = NodeCliService::new(
             cfg.clone(),
