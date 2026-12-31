@@ -13,7 +13,8 @@ import {
 import "./style.css";
 
 const TransactionStatusChecker = (): ReactElement => {
-    const { lastTransactionHash, setIsFlowCompleted } = useFaucetTransactions();
+    const { lastTransactionHash, pollGeneration, finishTransactionPolling } =
+        useFaucetTransactions();
 
     const [validationMessages, setValidationMessages] = useState<string[]>([]);
     const [countdown, setCountdown] = useState(POLL_INTERVAL_SEC);
@@ -23,7 +24,8 @@ const TransactionStatusChecker = (): ReactElement => {
     const pollIntervalRef = useRef<number | null>(null);
     const countdownRef = useRef<number | null>(null);
     const startTimeRef = useRef<number | null>(null);
-    const inFlightRef = useRef(false);
+    const inFlightRef = useRef<number | null>(null);
+    const activePollRef = useRef<number | null>(null);
     const mountedRef = useRef(true);
 
     const clearTimers = (): void => {
@@ -55,28 +57,26 @@ const TransactionStatusChecker = (): ReactElement => {
     const stopWithMessage = useCallback((message?: string): void => {
         clearTimers();
 
-        if (message) {
-            setValidationMessages(message ? [message] : []);
-        }
-    }, []);
+        if (message) setValidationMessages([message]);
+        finishTransactionPolling(pollGeneration, "retryable");
+    }, [pollGeneration, finishTransactionPolling]);
 
     const pollStatus = useCallback(async () => {
-        if (!lastTransactionHash || inFlightRef.current) {
+        if (!lastTransactionHash || inFlightRef.current === pollGeneration) {
             return;
         }
 
-        inFlightRef.current = true;
+        inFlightRef.current = pollGeneration;
 
         setIsLoading(true);
         setValidationMessages([]);
-        setIsFlowCompleted(false);
 
         try {
             const { status, msg: errorMessage } = await getTransactionStatus(
                 lastTransactionHash
             );
 
-            if (!mountedRef.current) {
+            if (!mountedRef.current || activePollRef.current !== pollGeneration) {
                 return;
             }
 
@@ -94,12 +94,12 @@ const TransactionStatusChecker = (): ReactElement => {
 
             if (status === DeployStatuses.FINALIZED) {
                 clearTimers();
-                setIsFlowCompleted(true);
+                finishTransactionPolling(pollGeneration, "finalized");
             }
         } catch (error) {
             console.error(error);
 
-            if (!mountedRef.current) {
+            if (!mountedRef.current || activePollRef.current !== pollGeneration) {
                 return;
             }
 
@@ -108,13 +108,14 @@ const TransactionStatusChecker = (): ReactElement => {
                 "Polling stopped: network or server error while fetching status."
             );
         } finally {
-            inFlightRef.current = false;
-
-            if (mountedRef.current) {
+            if (inFlightRef.current === pollGeneration) {
+                inFlightRef.current = null;
+            }
+            if (mountedRef.current && activePollRef.current === pollGeneration) {
                 setIsLoading(false);
             }
         }
-    }, [lastTransactionHash, stopWithMessage, setIsFlowCompleted]);
+    }, [lastTransactionHash, pollGeneration, stopWithMessage, finishTransactionPolling]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -127,6 +128,7 @@ const TransactionStatusChecker = (): ReactElement => {
     }, []);
 
     useEffect(() => {
+        activePollRef.current = pollGeneration;
         if (!lastTransactionHash) {
             reset(true);
             return;
@@ -162,8 +164,11 @@ const TransactionStatusChecker = (): ReactElement => {
             setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
         }, 1000);
 
-        return () => reset();
-    }, [lastTransactionHash, pollStatus, reset, stopWithMessage]);
+        return () => {
+            activePollRef.current = null;
+            reset();
+        };
+    }, [lastTransactionHash, pollGeneration, pollStatus, reset, stopWithMessage]);
 
     if (!lastTransactionHash) {
         return <div />;

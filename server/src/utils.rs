@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use rand::{rng, seq::SliceRandom};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::time::Duration;
 
 pub(crate) use node_cli::vault::tokens_to_dust as tokens_to_units;
@@ -42,19 +43,20 @@ async fn is_node_available(client: &Client, node: &NodeSocket) -> bool {
     }
 }
 
-pub async fn choose_random_node(nodes: &[NodeSocket]) -> Result<&NodeSocket> {
+pub async fn choose_random_node<'a>(
+    client: &Client,
+    nodes: &'a [NodeSocket],
+) -> Result<&'a NodeSocket> {
     if nodes.is_empty() {
         bail!("No available node sockets");
     }
-
-    let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
 
     let mut indices: Vec<usize> = (0..nodes.len()).collect();
     indices.shuffle(&mut rng());
 
     for &i in &indices {
         let node = &nodes[i];
-        if is_node_available(&client, node).await {
+        if is_node_available(client, node).await {
             return Ok(node);
         }
     }
@@ -157,14 +159,14 @@ mod tests {
             failed.socket.clone(),
             ready.socket.clone(),
         ];
-        let selected = choose_random_node(&nodes).await.unwrap();
+        let selected = choose_random_node(&Client::new(), &nodes).await.unwrap();
         assert_eq!(selected.http_port, ready.socket.http_port);
     }
 
     #[tokio::test]
     async fn selection_fails_when_no_node_is_ready() {
         let node = TestNode::start(StatusCode::OK, r#"{"isReady":false}"#).await;
-        let error = choose_random_node(std::slice::from_ref(&node.socket))
+        let error = choose_random_node(&Client::new(), std::slice::from_ref(&node.socket))
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "No reachable nodes");
@@ -172,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn selection_rejects_an_empty_inventory() {
-        let error = choose_random_node(&[]).await.unwrap_err();
+        let error = choose_random_node(&Client::new(), &[]).await.unwrap_err();
         assert_eq!(error.to_string(), "No available node sockets");
     }
 

@@ -1,18 +1,43 @@
 import DefaultLayout from "@layouts/DefaultLayout";
 import FaucetSection from "@sections/FaucetSection";
-import FaucetTransactionsContext from "@context/FaucetTransactionsContext";
+import FaucetTransactionsContext, {
+    type TransactionPollOutcome,
+} from "@context/FaucetTransactionsContext";
 import TransactionStatusCheckSection from "@sections/TransactionStatusCheckSection";
-import { useState, type ReactElement } from "react";
+import { useCallback, useState, type ReactElement } from "react";
 import "./style.css";
 
 const FaucetPage = (): ReactElement => {
-    const [lastTransactionHash, setLastTransactionHash] = useState<string>("");
-    const [isFlowCompleted, setIsFlowCompleted] = useState<boolean>(false);
+    const [transaction, setTransaction] = useState({
+        lastTransactionHash: "",
+        finalizedTransactionHash: "",
+        retryableTransactionHash: "",
+        pollGeneration: 0,
+    });
+
+    const startTransactionPolling = useCallback((deployId: string) => {
+        setTransaction((state) => ({
+            ...state,
+            lastTransactionHash: deployId,
+            retryableTransactionHash: "",
+            pollGeneration: state.pollGeneration + 1,
+        }));
+    }, []);
+
+    const finishTransactionPolling = useCallback((generation: number, outcome: TransactionPollOutcome) => {
+        setTransaction((state) => {
+            if (state.pollGeneration !== generation) return state;
+
+            return outcome === "finalized"
+                ? { ...state, finalizedTransactionHash: state.lastTransactionHash }
+                : { ...state, retryableTransactionHash: state.lastTransactionHash };
+        });
+    }, []);
 
     return (
         <DefaultLayout>
             <FaucetTransactionsContext.Provider
-                value={{ lastTransactionHash, isFlowCompleted, setLastTransactionHash, setIsFlowCompleted }}
+                value={{ ...transaction, startTransactionPolling, finishTransactionPolling }}
             >
                 <div className="faucet-page">
                     <FaucetSection />

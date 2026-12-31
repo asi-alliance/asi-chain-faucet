@@ -1,10 +1,14 @@
-import { createContext, Dispatch, SetStateAction, useContext } from "react";
+import { createContext, useContext } from "react";
+
+export type TransactionPollOutcome = "finalized" | "retryable";
 
 export interface IFaucetTransactionsContextValue {
-    isFlowCompleted: boolean;
-    setIsFlowCompleted: Dispatch<SetStateAction<boolean>>;
     lastTransactionHash: string;
-    setLastTransactionHash: Dispatch<SetStateAction<string>>;
+    finalizedTransactionHash: string;
+    retryableTransactionHash: string;
+    pollGeneration: number;
+    startTransactionPolling: (deployId: string) => void;
+    finishTransactionPolling: (generation: number, outcome: TransactionPollOutcome) => void;
 }
 
 const FaucetTransactionsContext = createContext(

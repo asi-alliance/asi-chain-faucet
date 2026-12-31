@@ -1,8 +1,11 @@
 use crate::{
-    api::models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+    api::{
+        middleware::transfer_limits::{extend_retry_after, TransferAdmission},
+        models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+    },
     services::{
         claims::ClaimError,
-        node_cli::{temporary_admission_refusal, NodeCliService, NotSubmitted, QueueCause},
+        node_cli::{temporary_admission_refusal, NotSubmitted, QueueCause},
     },
     AppState,
 };
@@ -10,34 +13,52 @@ use axum::{
     extract::State,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
-    Json as RequestJson,
+    Extension, Json as RequestJson,
 };
-use node_cli::vault::validate_address;
+use f1r3fly_rholang::rust::interpreter::util::vault_address::VaultAddress;
 use std::time::Duration;
+
+// Four Base58 prefix characters plus at most 50 for the 36-byte hash
+// and checksum. Bound the decode work and the stored recipient keys.
+const MAX_VAULT_ADDRESS_LEN: usize = 54;
 
 #[axum::debug_handler]
 pub async fn transfer_handler(
     State(state): State<AppState>,
+    Extension(admission): Extension<TransferAdmission>,
     RequestJson(request): RequestJson<TransferRequest>,
 ) -> ApiResult<TransferResponse> {
-    validate_address(&request.to_address).map_err(|error| {
+    if request.to_address.len() > MAX_VAULT_ADDRESS_LEN {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::validation_error(
+                "Vault address is too long.",
+            )),
+        )
+            .into_response());
+    }
+    VaultAddress::parse(&request.to_address).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::validation_error(&error.to_string())),
+            Json(ErrorResponse::validation_error(&error)),
         )
             .into_response()
     })?;
-    let node = NodeCliService::new(state.config.clone(), state.alerts.clone());
+    let retry_at = admission.check_recipient(&request.to_address)?;
     let deploy_id = state
         .claims
         .claim(
-            &node,
+            state.node.as_ref(),
             &request.to_address,
             &state.config.faucet_amount,
             &state.config.faucet_max_balance,
         )
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|error| {
+            let mut response = error.into_response();
+            extend_retry_after(&mut response, retry_at);
+            response
+        })?;
     Ok(Json(TransferResponse {
         deploy_id: Some(deploy_id),
     }))
@@ -45,19 +66,22 @@ pub async fn transfer_handler(
 
 impl IntoResponse for ClaimError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let (status, code, details) = match self {
             ClaimError::Busy => (
                 StatusCode::CONFLICT,
+                "claim_busy",
                 "A claim for this address is being processed. Retry shortly.",
             ),
             ClaimError::Ineligible => (
                 StatusCode::BAD_REQUEST,
+                "claim_ineligible",
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
             ),
             ClaimError::Unavailable(error) => {
                 tracing::error!(%error, "Claim could not be reconciled or persisted");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    "claim_unavailable",
                     "Claim unavailable. Any existing reservation is retained; retry later.",
                 )
             }
@@ -78,6 +102,23 @@ impl IntoResponse for ClaimError {
                 }
                 .into_response();
             }
+            ClaimError::RetryDeferred {
+                deploy_id,
+                retry_after,
+            } => {
+                let seconds = retry_after
+                    .as_secs()
+                    .saturating_add(u64::from(retry_after.subsec_nanos() > 0));
+                return SubmissionError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "deploy_submission_unknown",
+                    details: "The saved claim is pending. Retry after the indicated wait.".into(),
+                    cause: None,
+                    retry_after: Some(Duration::from_secs(seconds)),
+                    deploy_id,
+                }
+                .into_response();
+            }
             ClaimError::Submission {
                 deploy_id,
                 error,
@@ -89,7 +130,7 @@ impl IntoResponse for ClaimError {
         };
         (
             status,
-            Json(ErrorResponse::new(message.into(), Some(message.into()))),
+            Json(ErrorResponse::new(code.into(), Some(details.into()))),
         )
             .into_response()
     }
@@ -185,6 +226,44 @@ mod tests {
             .await
             .unwrap();
         (status, headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn claim_failures_use_short_codes_and_safe_details() {
+        for (error, expected_status, expected_code, expected_details) in [
+            (
+                ClaimError::Busy,
+                StatusCode::CONFLICT,
+                "claim_busy",
+                "A claim for this address is being processed. Retry shortly.",
+            ),
+            (
+                ClaimError::Ineligible,
+                StatusCode::BAD_REQUEST,
+                "claim_ineligible",
+                "Address balance must be strictly below the pre-claim eligibility threshold.",
+            ),
+            (
+                ClaimError::Unavailable(anyhow::anyhow!(
+                    "journal fsync failed for /srv/faucet/claims"
+                )),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "claim_unavailable",
+                "Claim unavailable. Any existing reservation is retained; retry later.",
+            ),
+        ] {
+            let (status, headers, body) = render(error).await;
+            assert_eq!(status, expected_status);
+            assert_eq!(body["error"], expected_code);
+            assert_eq!(body["details"], expected_details);
+            assert_ne!(body["error"], body["details"]);
+            assert!(!body["details"]
+                .as_str()
+                .unwrap()
+                .contains("journal fsync failed"));
+            assert!(body.get("deploy_id").is_none());
+            assert!(headers.get(header::RETRY_AFTER).is_none());
+        }
     }
 
     #[tokio::test]
@@ -291,6 +370,19 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], "deploy_queue_full");
         assert_eq!(headers[header::RETRY_AFTER], "7");
+    }
+
+    #[tokio::test]
+    async fn pending_retry_returns_the_original_id_and_rounded_wait() {
+        let (status, headers, body) = render(ClaimError::RetryDeferred {
+            deploy_id: "saved-deploy".into(),
+            retry_after: Duration::from_millis(1500),
+        })
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(body["error"], "deploy_submission_unknown");
+        assert_eq!(body["deploy_id"], "saved-deploy");
     }
 
     #[tokio::test]

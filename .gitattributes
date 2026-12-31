@@ -1,0 +1,5 @@
+# Keep shell entrypoints and scripts executable inside Linux containers and
+# CI, regardless of the host's core.autocrlf setting.
+.gitattributes text eol=lf
+*.sh text eol=lf
+*.envsh text eol=lf

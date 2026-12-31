@@ -9,14 +9,14 @@ import { type ReactElement } from "react";
 import "./style.css";
 
 const TransactionStatusCheckSection = (): ReactElement => {
-    const { lastTransactionHash, setLastTransactionHash } =
+    const { lastTransactionHash, startTransactionPolling } =
         useFaucetTransactions();
 
     const { setValue, isValueValid, validationMessages } =
         useInputWithValidation(DEPLOY_ID_VALIDATION_CONFIG);
 
     const updateTransactionHash = (hash: string): void => {
-        setLastTransactionHash(hash);
+        if (hash !== lastTransactionHash) startTransactionPolling(hash);
         setValue(hash);
     };
 

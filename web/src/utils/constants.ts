@@ -11,14 +11,6 @@ const enum FaucetCoins {
     ASI = "ASI",
 }
 
-const enum FaucetPhases {
-    ELIGIBILITY_TEST = "ELIGIBILITY_TEST",
-    READY_TO_CLAIM = "READY_TO_CLAIM",
-    IN_PROGRESS = "IN_PROGRESS",
-    COMPLETED = "COMPLETED",
-    ERROR = "ERROR",
-}
-
 enum DeployStatuses {
     DEPLOYING = "Deploying",
     FINALIZED = "Finalized",
@@ -31,6 +23,5 @@ export {
     POLL_INTERVAL_SEC,
     MINUTES_TO_MS_MULTIPLIER,
     FaucetCoins,
-    FaucetPhases,
     DeployStatuses,
 };

@@ -1,6 +1,6 @@
 use crate::{
     api::models::{ApiResult, DeployStatusResponse, ErrorResponse},
-    services::node_cli::{DeployInfo, NodeCliService},
+    services::node_cli::DeployInfo,
     utils::validate_deploy_id,
     AppState,
 };
@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
-use tracing::{error, info};
+use tracing::{debug, error};
 
 fn to_status_response(info: &DeployInfo) -> DeployStatusResponse {
     if let Some(err) = &info.system_deploy_error {
@@ -54,8 +54,6 @@ pub async fn deploy_info_handler(
     State(state): State<AppState>,
     Path(deploy_id): Path<String>,
 ) -> ApiResult<DeployStatusResponse> {
-    let node_cli_service = NodeCliService::new(state.config.clone(), state.alerts.clone());
-
     if !validate_deploy_id(&deploy_id) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -66,9 +64,9 @@ pub async fn deploy_info_handler(
             .into_response());
     }
 
-    match node_cli_service.get_deploy_info(deploy_id.clone()).await {
+    match state.node.get_deploy_info(deploy_id.clone()).await {
         Ok(deploy_info) => {
-            info!(
+            debug!(
                 "FAUCET: Deploy info retrieved successfully for ID: {}",
                 deploy_id
             );

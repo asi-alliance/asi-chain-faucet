@@ -30,8 +30,9 @@ For complete project documentation, see the [main README](../README.md) in the r
    cargo fetch --locked
    ```
 
-   The backend uses [F1R3FLY-io/rust-client](https://github.com/F1R3FLY-io/rust-client)
-   at the revision in [Cargo.toml](Cargo.toml); `asi-alliance/asi-chain-client` `rust-dev` mirrors that commit.
+   The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
+   with CLI features disabled. [Cargo.toml](Cargo.toml) pins the release commit
+   `9bf296a5b57a6f6e1fc0eec1782ccb8b200e5964`.
    Cargo fetches the client automatically.
    [Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
    Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
@@ -63,11 +64,41 @@ Review all three values together and check the effective ASI and atomic
 amounts in startup logs.
 
 The observer must serve `/api/balance/{address}` and
-`/api/deploy-finalization-status/{id}`. Missing finalization support is reported
-as an error when querying deploy status. Keep
-`FAUCET_CLAIMS_DIR` and `FAUCET_NETWORK_ID` stable across upgrades. See
+`/api/deploy-finalization-status/{id}`. Claim recovery additionally sends the
+saved signed deploy to `POST /api/deploy-finalization-status` and verifies a
+reconciled expiry against `/api/status` (`deployLifespan`, `maxParentDepth` and
+`lastFinalizedBlockNumber`). These require a node build with saved-deploy
+reconciliation (f1r3node-rust #1180); an observer without the reconciliation
+endpoint keeps signature-only results, so a never-observed deploy remains
+pending, and missing finalization support is reported as an error when querying
+deploy status. The faucet checks the observer's network and shard against the
+saved claim before accepting a terminal verdict. Keep `FAUCET_CLAIMS_DIR` and
+`FAUCET_NETWORK_ID` stable across upgrades. See
 [inspection and recovery](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation)
-for claims that remain pending.
+for claims that remain pending and legacy reservations without an original
+network snapshot. Entries written before `reserved_at` was added are aged from
+the journal file time.
+Review `FAUCET_CLAIM_OVERDUE_SEC` (default 1800 seconds) for the pending-claim
+alert threshold. Observer endpoints used for reconciliation must be served
+directly without redirects.
+
+Each process enforces local `POST /transfer` limits (one attempt per client IP
+every 15 seconds and per validated recipient every 30 seconds) and public
+`GET`/`HEAD /balance/{address}` limits (one attempt per client IP every 60
+seconds). Behind a reverse proxy, set `FAUCET_TRUSTED_PROXY_IPS` and
+`FAUCET_X_FORWARDED_FOR_HOPS`; malformed forwarded headers return HTTP 400.
+Limits reset on restart and are not shared across processes. Transfer bodies
+are limited to 1 MiB, and transfer recipients must pass base58 vault address
+validation with the `1111` prefix, 40–54 characters and a valid checksum.
+
+Pending claim retries persist a 30-second resubmission deadline and return HTTP
+503 `deploy_submission_unknown` with the original `deploy_id` and `Retry-After`
+until it passes, while observer reconciliation continues. Claim and submission
+errors use machine-readable `error` codes with explanations in `details`; see
+[API.md](API.md). Startup validates observer hosts, ports and
+`FAUCET_CLAIM_OVERDUE_SEC`; malformed values prevent startup. The validator
+inventory is captured at startup, so restart after changing `NODE_HOSTS` or
+node ports.
 
 ---
 
@@ -94,18 +125,22 @@ src/
 │   │   ├── balance.rs
 │   │   └── deploy.rs
 │   └── middleware/      # Custom middleware
-│       └── request_id.rs
+│       ├── balance_limits.rs
+│       ├── mod.rs
+│       ├── request_id.rs
+│       └── transfer_limits.rs
 │
 └── services/            # Business logic
     ├── mod.rs
     ├── alerts.rs        # Mattermost notifications
     ├── claims.rs        # Durable per-recipient reservations
+    ├── metrics.rs       # Process-local claim metrics and log snapshots
     └── node_cli.rs      # Blockchain interaction service
 ```
 
 ### Request Flow
 
-1. **Middleware Chain** - Request ID, CORS, Body limit, Timeout
+1. **Middleware Chain** - Request ID, CORS, compression, 1 MiB body limit, client IP resolution, transfer and public balance rate limits, and a 7-second deploy-status timeout
 2. **Handler** - Route-specific processing
 3. **Service Layer** - Business logic and blockchain interaction
 4. **Response** - JSON serialization and compression
@@ -124,6 +159,7 @@ src/
 - Configure `OBSERVER_HOST`, `OBSERVER_GRPC_PORT` and `OBSERVER_HTTP_PORT`. Set `OBSERVER_GRPC_HOST` when the HTTP host is a load balancer and gRPC uses a direct observer.
 - Initial balance reads use gRPC, with one finalized HTTP balance read on transport or service unavailability. Claim reconciliation verifies the inclusion block and finalized height over HTTP.
 - Deploy status via `GET /api/deploy-finalization-status/{id}` (HTTP)
+- Saved-deploy reconciliation via `POST /api/deploy-finalization-status` (HTTP), with expiry evidence checked against `/api/status`
 
 ---
 
@@ -140,7 +176,7 @@ src/
 **API Endpoints:**
 - `GET /config` - Public precision, atomic amounts and eligibility policy
 - `POST /transfer` - Send tokens to address
-- `GET /balance/:address` - Query address balance
+- `GET`/`HEAD /balance/:address` - Query address balance
 - `GET /deploy/:deploy_id` - Check transaction status
 
 **Key Configuration:**
@@ -155,9 +191,19 @@ OBSERVER_HTTP_PORT=40453       # default: 40453
 ALERTS_ENABLED=false           # default: false
 MATTERMOST_WEBHOOK_URL=        # required when ALERTS_ENABLED=true
 ALERT_ENVIRONMENT=unknown      # environment label shown in alerts
+FAUCET_CLAIM_OVERDUE_SEC=1800  # pending-claim alert threshold; never releases
+FAUCET_TRUSTED_PROXY_IPS=      # exact socket peer IPs allowed to supply X-Forwarded-For
+FAUCET_X_FORWARDED_FOR_HOPS=1  # client IP position from the right of X-Forwarded-For
 ```
 
-**Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable or a transfer or deploy fails. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list and webhook setup.
+**Rate limits:** Transfer requests are limited per client IP and per recipient;
+public balance reads are limited per client IP. See
+[CONFIGURATION.md](CONFIGURATION.md#transfer-rate-limits) for limits and trusted
+proxy setup.
+
+**Critical error alerts:** with `ALERTS_ENABLED=true`, the server posts to a Mattermost incoming webhook when no validator node is reachable, a transfer or deploy fails, or a pending reservation stays reserved past `FAUCET_CLAIM_OVERDUE_SEC`. See [CONFIGURATION.md](CONFIGURATION.md#critical-error-alerts) for the full variable list, webhook setup and the [manual recovery guide](CONFIGURATION.md#inspecting-and-recovering-a-stuck-reservation).
+
+**Claim metrics:** pending-age and deploy-failure counters/gauges are process-local and logged as changed snapshots at most once per minute. There is no public metrics endpoint; see [CONFIGURATION.md](CONFIGURATION.md#claim-metrics).
 
 **Token precision:** Set `FAUCET_TOKEN_DECIMALS` to the chain's actual precision (default 18). The frontend reads precision and exact atomic limits from the backend's `/config` endpoint.
 

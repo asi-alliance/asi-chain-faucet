@@ -6,7 +6,7 @@ import { type ReactElement } from "react";
 import "./style.css";
 
 const TransactionStatusCheckSection = (): ReactElement => {
-    const { lastTransactionHash, setLastTransactionHash } =
+    const { lastTransactionHash, startTransactionPolling } =
         useFaucetTransactions();
 
     return (
@@ -18,7 +18,9 @@ const TransactionStatusCheckSection = (): ReactElement => {
                         placeholder="Deploy ID"
                         helperText="Paste or enter deploy_id"
                         initialValue={lastTransactionHash}
-                        onChange={setLastTransactionHash}
+                        onChange={(hash) => {
+                            if (hash !== lastTransactionHash) startTransactionPolling(hash);
+                        }}
                     />
                 </div>
 
