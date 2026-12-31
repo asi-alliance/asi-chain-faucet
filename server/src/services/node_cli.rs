@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
 
+mod protocol7;
+
 const PUBLIC_BALANCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct NodeCliService {
@@ -144,6 +146,8 @@ struct TransferCompatibility {
     shard_id: String,
     api_version: String,
     native_token_decimals: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_genesis: Option<String>,
 }
 
 impl TransferCompatibility {
@@ -153,6 +157,7 @@ impl TransferCompatibility {
             "Missing node network or shard identity"
         );
         Ok(Self {
+            native_genesis: None,
             network_id: status.network_id.clone(),
             shard_id: status.shard_id.clone(),
             api_version: status
@@ -492,6 +497,9 @@ impl NodeCliService {
     }
 
     async fn prepare_transfer(&self, to_address: &str) -> Result<Vec<u8>> {
+        if self.config.protocol_version == 7 {
+            return self.prepare_native(to_address).await;
+        }
         let private_key_hex = self
             .config
             .private_key
@@ -555,6 +563,10 @@ impl NodeCliService {
         prepared: &PreparedTransfer,
         deploy: &node_cli::SignedDeploy,
     ) -> Result<()> {
+        self.verify_profile(prepared)?;
+        if self.config.protocol_version == 7 {
+            return self.submit_native(prepared, deploy).await;
+        }
         let legacy_identity;
         let compatibility = match &prepared.compatibility {
             Some(compatibility) => compatibility,
@@ -670,11 +682,22 @@ impl NodeCliService {
     }
 
     pub async fn get_balance(&self, address: &str) -> Result<String> {
+        if self.config.protocol_version == 7 {
+            return self.native_balance(address, None).await;
+        }
         self.read_balance(address, &self.observer_grpc, grpc_balance_unavailable)
             .await
     }
 
     pub async fn get_public_balance(&self, address: &str) -> Result<String> {
+        if self.config.protocol_version == 7 {
+            return tokio::time::timeout(
+                PUBLIC_BALANCE_TIMEOUT,
+                self.native_balance(address, None),
+            )
+            .await
+            .context("Native balance query timed out")?;
+        }
         let grpc = self
             .observer_grpc
             .clone()
@@ -813,6 +836,11 @@ impl NodeCliService {
 
     /// Return the deploy status and whether the execution detail was confirmed.
     async fn poll_deploy_info(&self, id: &str) -> Result<(DeployInfo, bool)> {
+        if self.config.protocol_version == 7 {
+            let (info, _) = self.native_outcome(id).await?;
+            let settled = info.finalization.state == "Finalized";
+            return Ok((info, settled));
+        }
         let max_wait = self.config.deploy_max_wait_sec;
         let check_interval = self.config.deploy_check_interval_sec;
         let max_attempts = (max_wait / check_interval).max(1);
@@ -1006,6 +1034,14 @@ impl NodeCliService {
             deploy.id() == id,
             "Claim journal deploy ID does not match its signed bytes"
         );
+        self.verify_profile(&prepared)?;
+        if self.config.protocol_version == 7 {
+            let (info, proof) = self.native_outcome(id).await?;
+            return Ok(match (info.finalization.state.as_str(), proof) {
+                ("Finalized", Some(hash)) => ClaimStatus::Finalized(hash),
+                _ => ClaimStatus::Pending,
+            });
+        }
         let (deploy_data, body) = observer_deploy(&prepared.signed)?;
         let endpoint = self.observer.endpoint();
         let client = &self.status_client;
@@ -1228,7 +1264,14 @@ fn deploy_failure(detail: &serde_json::Value) -> (Option<String>, bool) {
 }
 
 impl crate::services::claims::ClaimNode for NodeCliService {
+    fn native_claim_cooldown(&self) -> Option<Duration> {
+        (self.config.protocol_version == 7)
+            .then(|| Duration::from_secs(self.config.claim_cooldown_sec))
+    }
     async fn balance(&self, address: &str, block: Option<&str>) -> Result<String> {
+        if self.config.protocol_version == 7 {
+            return self.native_balance(address, block).await;
+        }
         if let Some(block) = block {
             let observer = &self.observer;
             let inclusion = observer.balance(address, Some(block)).await?;

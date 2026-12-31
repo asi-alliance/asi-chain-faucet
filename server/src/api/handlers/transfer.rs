@@ -72,6 +72,27 @@ impl IntoResponse for ClaimError {
                 "claim_busy",
                 "A claim for this address is being processed. Retry shortly.",
             ),
+            ClaimError::AboveCeiling => (
+                StatusCode::BAD_REQUEST,
+                "claim_ineligible",
+                "This claim would exceed the balance limit.",
+            ),
+            ClaimError::Cooldown(remaining) => {
+                let seconds = remaining
+                    .as_secs()
+                    .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, seconds.to_string())],
+                    Json(ErrorResponse::new(
+                        "claim_cooldown".into(),
+                        Some(format!(
+                            "This address can claim again in {seconds} seconds."
+                        )),
+                    )),
+                )
+                    .into_response();
+            }
             ClaimError::Ineligible => (
                 StatusCode::BAD_REQUEST,
                 "claim_ineligible",

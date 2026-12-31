@@ -14,6 +14,14 @@ for (const decimals of [8, 18]) {
         assert.equal(isEligible((ceiling + 1n).toString(), ceiling), false);
     });
 }
+test('a native payout can reach the limit but cannot exceed it by one atomic unit', () => {
+    const amount = decimalToAtomic('100', 18);
+    const cap = decimalToAtomic('500', 18);
+    assert.equal(isEligible((cap - amount).toString(), cap, amount), true);
+    assert.equal(isEligible((cap - amount + 1n).toString(), cap, amount), false);
+    assert.equal(isEligible(cap.toString(), cap, amount), false);
+});
+
 test('wide amounts and invalid balance responses fail without rounding', () => {
     assert.equal(decimalToAtomic('10.000000000000000001', 18), 10000000000000000001n);
     assert.equal(parseAtomic(UINT256_MAX.toString()), UINT256_MAX);

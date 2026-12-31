@@ -101,6 +101,15 @@ cargo run --release
 
 Server starts on `http://0.0.0.0:40470` by default (from .env.example).
 
+### Protocol 7 payments
+
+For native wallets, use the [Protocol 7 profile](server/CONFIGURATION.md#protocol-7-native-wallets).
+It pins one HTTP validator, an archive observer, the network, shard and genesis.
+The backend signs with the existing Rust client, checks the recipient ceiling
+again at execution, and waits for the native payment reply in finalized state.
+The [API behavior](server/API.md#native-payment-status) includes a persistent
+per-address cooldown. The legacy profile remains the default.
+
 ### Upgrading an existing backend
 
 Before restarting, explicitly set `FAUCET_AMOUNT=10000` and
@@ -112,7 +121,7 @@ set it to the actual chain precision, even if the deployment previously set
 only `FAUCET_AMOUNT`. Review all three settings together. Startup logs show
 the effective amount and ceiling in ASI and atomic units.
 
-The observer must serve `/api/balance/{address}` and
+In the legacy profile the observer must serve `/api/balance/{address}` and
 `/api/deploy-finalization-status/{id}`. For a deploy it has never observed, claim
 recovery also uses `POST /api/deploy-finalization-status` with the saved signed
 deploy. The faucet verifies a reconciled expiry against `/api/status`
@@ -131,7 +140,7 @@ seconds) controls when a retried pending claim raises an alert. Journals that
 predate `reserved_at` are aged from their file time. Observer endpoints used
 for reconciliation must be served directly without redirects.
 
-Pending claim retries persist a 30-second resubmission deadline. Before it
+Legacy claim retries persist a 30-second resubmission deadline. Before it
 expires, the API returns HTTP 503 `deploy_submission_unknown` with the saved
 `deploy_id` and `Retry-After` while observer reconciliation continues. Claim
 and submission errors carry machine-readable codes in `error` and explanations
@@ -151,6 +160,12 @@ inventory is captured at startup, so restart the service after changing
 `NODE_HOSTS` or node ports.
 
 ### Running the Frontend
+
+For a path-mounted build, pass `--build-arg VITE_PUBLIC_BASE=/faucet/` and
+`--build-arg VITE_BASE_URL=/faucet/api` to the web image build. Route
+`/faucet/*` to this container with the leading `/faucet` removed and redirect
+`/faucet` to `/faucet/`. Set `FAUCET_API_ORIGIN` to the private API origin at
+runtime. The existing root deployment still defaults to `/` and `/api`.
 
 ```bash
 cd ../web

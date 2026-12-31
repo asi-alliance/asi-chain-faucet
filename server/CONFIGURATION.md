@@ -6,6 +6,40 @@ Complete configuration guide for ASI Chain Faucet backend server.
 
 ## Overview
 
+### Protocol 7 native wallets
+
+The default `FAUCET_PROTOCOL_VERSION=1` retains the legacy wallet behavior.
+To select Protocol 7 and accounting authority 8, set each of these values
+for the same chain. The example uses a 100 ASI payout and a 500 ASI limit.
+
+```dotenv
+FAUCET_PROTOCOL_VERSION=7
+FAUCET_NETWORK_ID=<networkId>
+FAUCET_SHARD_ID=<shardId>
+FAUCET_GENESIS_HASH=<64 hex digits from block zero>
+FAUCET_TOKEN_DECIMALS=18
+FAUCET_AMOUNT=100
+FAUCET_MAX_BALANCE=500
+FAUCET_CLAIM_COOLDOWN_SEC=86400
+DEPLOY_PHLO_LIMIT=20000
+```
+
+Set `NODE_HOSTS`, `NODE_HTTP_PORTS` and `NODE_GRPC_PORTS` to one-element
+arrays. Use a single validator and an independent read-only archive observer.
+The shared startup inventory still parses gRPC ports. Native payments, balance
+reads and settlement checks use HTTP. Both nodes must serve block zero, the
+configured network and shard, protocol 7, authority 8 and the configured ASI
+precision. Keep a dedicated funded signer and a persistent `FAUCET_CLAIMS_DIR`
+per genesis. Never share a journal between profiles.
+
+A 400 ASI balance can receive the example payout. At 400 ASI plus one atomic
+unit, the request fails. The signed contract checks the balance again just
+before the transfer. The cooldown starts at the durable reservation time.
+An unresolved claim keeps its original deploy ID across retries and restarts.
+The server never automatically resubmits that payment. Inspect a missing or
+inconclusive result using the [payment status](API.md#native-payment-status)
+before considering manual recovery.
+
 ### Exact amounts and native precision
 
 `FAUCET_TOKEN_DECIMALS` is an integer in 0..18, default 18. The selected node
@@ -17,10 +51,9 @@ the status provides no cap and rejects a nonpositive advertised cap.
 `FAUCET_AMOUNT` and `FAUCET_MAX_BALANCE` both use ASI token decimal strings:
 `10000` means 10,000 ASI, regardless of configured precision. Fractional ASI
 values are accepted only when exactly representable at that precision. Both
-values are scaled once at startup into exact uint256 atomic units. Eligibility
-is strictly `balance < ceiling`; equality is ineligible.
-The threshold applies to the balance before distribution, not the resulting
-post-transfer balance. It is not a cumulative claim or rate limit.
+values are scaled once at startup into exact uint256 atomic units. Protocol 1
+requires `balance < ceiling` before distribution. Protocol 7 checks
+`balance + payout <= ceiling` at admission and again during execution.
 The default eligibility ceiling is 20,000 whole ASI tokens. Review monetary
 settings explicitly when changing network precision. Invalid or overflowing monetary configuration fails startup.
 Effective amounts and ceilings are logged at
@@ -31,7 +64,7 @@ eligibility ceiling and the eligibility policy. The frontend reads these
 server settings together with the balance. Its legacy `VITE_TOKEN_DECIMALS`
 and `VITE_FAUCET_BALANCE_LIMIT` settings are ignored; `/config` is authoritative.
 Unavailable, malformed, negative, or inexact balance responses do not enable claims.
-Balance reads retain the system-vault exploratory query and the configured
+Legacy balance reads retain the system-vault exploratory query and the configured
 `EXPLORATORY_RETRY_BUDGET_SEC` for observer capacity refusals.
 
 The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
@@ -41,7 +74,7 @@ Cargo fetches the client automatically.
 [Cargo.lock](Cargo.lock) records the exact client and node protocol revisions.
 Phlo prices are positive uint256 values and are encoded as 32-byte protobuf values.
 The validator and observer must support the uint256 monetary wire protocol.
-The ASI system-vault transfer ABI and exact balance query remain in use.
+Protocol 1 uses the ASI system-vault ABI. Protocol 7 uses `rho:rev:wallet` and exact integer balances.
 HTTP integer and Phlo price responses accept string and legacy numeric encodings.
 Balances, transfer amounts and the validator's minimum Phlo price retain
 uint256 precision. The client rejects a zero price or a maximum charge
@@ -215,7 +248,7 @@ FAUCET_AMOUNT=10000  # Send 10,000 ASI per request
 FAUCET_MAX_BALANCE=20000
 ```
 
-**Description:** Pre-claim eligibility ceiling in whole ASI tokens. A balance equal to the ceiling is ineligible.
+**Description:** ASI eligibility limit. Protocol 1 requires a pre-claim balance strictly below the limit. Protocol 7 requires a resulting balance at or below it.
 
 **Format:** Positive decimal token string, exactly representable at configured precision and within uint256 atomic units.
 

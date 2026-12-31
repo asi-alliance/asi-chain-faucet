@@ -15,6 +15,27 @@ on port 8000 when `SERVER_PORT` is unset.
 
 ---
 
+## Native payment status
+
+The optional [Protocol 7 profile](CONFIGURATION.md#protocol-7-native-wallets)
+adds `claim_cooldown_sec` to `GET /config` and changes `eligibility_policy` to
+`post_claim_ceiling`. Check the balance plus the full payout against the
+inclusive ceiling using integer atomic units.
+
+`POST /transfer` returns the saved deploy ID on an unresolved payment.
+A confirmed claim within its cooldown returns HTTP 429 with `claim_cooldown`
+and a `Retry-After` delay. A payout above the limit returns HTTP 400 with
+`claim_ineligible`. The usual per-IP and recipient throttles also apply.
+
+`GET /deploy/{id}` stays at `Deploying` while the order, execution receipt
+or native reply is pending. A successful payout needs the same ID and order
+hash in the receipt response, a finalized order and a positive reply on the
+deploy ID channel in finalized state. The node can discard the execution
+receipt after its retention window. For `notRetained`, the server still
+requires the matching order and durable positive reply. A failed execution
+or a negative wallet reply reports `DeployError`. Ambiguous claims stay
+reserved for review.
+
 ## Common Response Format
 
 ### Success Response
