@@ -438,7 +438,9 @@ mod cooldown_tests {
 
         for value in ["", "0", "-1", "1.5", "4294967296"] {
             let error = RequestCooldowns::load(|_| Ok(value.into())).unwrap_err();
-            assert!(error.to_string().contains("FAUCET_TRANSFER_IP_COOLDOWN_SEC"));
+            assert!(error
+                .to_string()
+                .contains("FAUCET_TRANSFER_IP_COOLDOWN_SEC"));
         }
     }
 }
