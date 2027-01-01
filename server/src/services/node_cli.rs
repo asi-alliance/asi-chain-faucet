@@ -2231,9 +2231,9 @@ mod claim_tests {
         ))
         .await;
         let (port, faucet) = serve(crate::api::create_router(crate::AppState {
-            captcha: Some(Arc::new(crate::services::captcha::ClaimCaptcha::fixture(
-                verify_port,
-            ))),
+            captcha: Some(Arc::new(
+                crate::api::middleware::captcha::ClaimCaptcha::fixture(verify_port),
+            )),
             config: Arc::new(node.config.clone()),
             node: Arc::new(node),
             claims: Arc::new(claims),

@@ -6,8 +6,8 @@ async function fetchMonetaryConfig() {
     if (!response.ok) throw new Error("Faucet amount configuration is unavailable");
     const config = await response.json();
     return {
-        siteKey: typeof config.turnstile_site_key === "string" ? config.turnstile_site_key.trim() : "",
         decimals: validateDecimals(config.native_token_decimals),
+        siteKey: typeof config.turnstile_site_key === "string" ? config.turnstile_site_key.trim() : "",
         amount: parseAtomic(config.faucet_amount),
         ceiling: parseAtomic(config.eligibility_ceiling),
     };

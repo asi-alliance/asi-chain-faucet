@@ -4,11 +4,10 @@ use std::{net::SocketAddr, sync::Arc};
 use tracing::info;
 
 use crate::{
-    api::create_router,
+    api::{create_router, middleware::captcha::ClaimCaptcha},
     config::AppConfig,
     services::{
         alerts::AlertService,
-        captcha::ClaimCaptcha,
         claims::ClaimStore,
         metrics::{spawn_log_reporter, Metrics},
         node_cli::NodeCliService,

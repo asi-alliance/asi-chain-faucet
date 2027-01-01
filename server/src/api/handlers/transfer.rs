@@ -1,10 +1,14 @@
 use crate::{
     api::{
-        middleware::transfer_limits::{extend_retry_after, TransferAdmission, TransferAudit},
+        middleware::{
+            captcha::CaptchaError,
+            transfer_limits::{
+                extend_retry_after, TransferAdmission, TransferAudit, TransferClient,
+            },
+        },
         models::{ErrorResponse, TransferRequest, TransferResponse},
     },
     services::{
-        captcha::CaptchaError,
         claims::ClaimError,
         node_cli::{temporary_admission_refusal, NotSubmitted, QueueCause},
     },
@@ -18,6 +22,7 @@ use axum::{
 };
 use f1r3fly_rholang::rust::interpreter::util::vault_address::VaultAddress;
 use std::time::Duration;
+use tracing::Instrument;
 
 // Four Base58 prefix characters plus at most 50 for the 36-byte hash
 // and checksum. Bound the decode work and the stored recipient keys.
@@ -27,6 +32,7 @@ const MAX_VAULT_ADDRESS_LEN: usize = 54;
 pub async fn transfer_handler(
     State(state): State<AppState>,
     Extension(admission): Extension<TransferAdmission>,
+    Extension(client): Extension<TransferClient>,
     RequestJson(request): RequestJson<TransferRequest>,
 ) -> Response {
     if request.to_address.len() > MAX_VAULT_ADDRESS_LEN {
@@ -57,18 +63,14 @@ pub async fn transfer_handler(
     let verification = match &state.captcha {
         Some(captcha) => {
             captcha
-                .verify(
-                    request.captcha_token.as_deref(),
-                    &wallet,
-                    admission.client_ip,
-                )
+                .verify(request.captcha_token.as_deref(), &wallet, client.client_ip)
                 .await
         }
         None => Err(CaptchaError::Unavailable),
     };
     let failure = match verification {
-        Ok(digest) if admission.redeem(digest) => None,
-        Ok(_) | Err(CaptchaError::Invalid) => Some((
+        Ok(()) => None,
+        Err(CaptchaError::Invalid) => Some((
             StatusCode::FORBIDDEN,
             "captcha_invalid",
             "Complete a fresh verification for this address.",
@@ -99,6 +101,13 @@ pub async fn transfer_handler(
             &state.config.faucet_amount,
             &state.config.faucet_max_balance,
         )
+        .instrument(tracing::info_span!(
+            target: "asi_faucet::claim",
+            "claim",
+            request_id = %client.request_id,
+            client_ip = %client.client_ip,
+            wallet = %wallet,
+        ))
         .await;
     match claim {
         Ok(id) => record("submitted", Some(id.clone())).attach(

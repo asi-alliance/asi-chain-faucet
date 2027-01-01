@@ -549,6 +549,14 @@ impl ClaimStore {
         // Persist the cooldown and clear any refusal proof before sending.
         let reservation = guard.save(reservation).await?;
         let deploy_id = reservation.deploy_id.clone();
+        // The request can disconnect while the validator processes the signed
+        // deploy. Record its ID in the request span before that boundary.
+        tracing::info!(
+            target: "asi_faucet::claim",
+            deploy_id = %deploy_id,
+            outcome = "submitting",
+            "Submitting saved Faucet deploy"
+        );
         let Err(error) = node.submit(&reservation.signed).await else {
             return Ok(deploy_id);
         };

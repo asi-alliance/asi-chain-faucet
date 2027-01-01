@@ -1,8 +1,13 @@
+use super::transfer_limits::{Cooldown, MAX_KEYS_PER_LIMIT};
 use crate::{config::Secret, AppConfig};
 use reqwest::{redirect::Policy, Client};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio::sync::Semaphore;
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -15,6 +20,7 @@ pub(crate) struct ClaimCaptcha {
     hostname: String,
     client: Client,
     slots: Semaphore,
+    redeemed: Mutex<Cooldown<[u8; 32]>>,
     endpoint: String,
 }
 
@@ -59,6 +65,7 @@ impl ClaimCaptcha {
             hostname,
             client,
             slots: Semaphore::new(32),
+            redeemed: Mutex::new(Cooldown::new(Duration::from_secs(300), MAX_KEYS_PER_LIMIT)),
             endpoint: SITEVERIFY.into(),
         })
     }
@@ -85,7 +92,7 @@ impl ClaimCaptcha {
         token: Option<&str>,
         recipient: &str,
         ip: IpAddr,
-    ) -> Result<[u8; 32], CaptchaError> {
+    ) -> Result<(), CaptchaError> {
         use CaptchaError::{Invalid, Unavailable};
         let token = token
             .filter(|t| {
@@ -137,7 +144,15 @@ impl ClaimCaptcha {
         {
             return Err(Invalid);
         }
-        Ok(Sha256::digest(token.as_bytes()).into())
+        // Cover simultaneous redemptions while the provider converges.
+        // At capacity refuse new proofs without evicting any live entry.
+        let digest = Sha256::digest(token.as_bytes()).into();
+        let mut redeemed = self.redeemed.lock().map_err(|_| Unavailable)?;
+        match redeemed.admit(digest, Instant::now()) {
+            Ok(_) => Ok(()),
+            Err(_) if redeemed.contains(&digest) => Err(Invalid),
+            Err(_) => Err(Unavailable),
+        }
     }
 }
 
@@ -193,7 +208,14 @@ mod tests {
                 Err(CaptchaError::Unavailable)
             );
         }
-        assert!(captcha.verify(Some("valid"), "recipient", ip).await.is_ok());
+        let (first, second) = tokio::join!(
+            captcha.verify(Some("valid"), "recipient", ip),
+            captcha.verify(Some("valid"), "recipient", ip),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(()), Err(CaptchaError::Invalid)) | (Err(CaptchaError::Invalid), Ok(()))
+        ));
         server.abort();
     }
 }

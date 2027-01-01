@@ -820,9 +820,11 @@ The table is local and resets on restart. The signed claim journal stays separat
 ### Transfer logs
 
 The `asi_faucet::claim` tracing target emits an info event at the end of each
-transfer request. Keep the info level enabled. Each event includes `request_id`,
+completed transfer request. Keep the info level enabled. Each result includes `request_id`,
 `client_ip`, `wallet`, `deploy_id`, `outcome` and HTTP `status`. Early rejections
-leave unavailable fields empty. A submitted deploy can still fail on chain.
+leave unavailable fields empty. An additional `submitting` event records the
+deploy ID in the claim span before contacting a validator, even if the client
+disconnects during submission. A submitted deploy can still fail on chain.
 Only a validated address is recorded. Do not log request bodies, tokens, signed
 deploys or raw forwarding headers. Restrict log access to operators, configure
 rotation and set a short retention period for these linked IP and wallet records.

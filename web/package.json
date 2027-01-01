@@ -4,7 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "test:amounts": "node --experimental-strip-types --test tests/amounts.test.mjs tests/claimCaptcha.test.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:amounts": "node --experimental-strip-types --test tests/amounts.test.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",

@@ -22,7 +22,6 @@ pub(super) const MAX_KEYS_PER_LIMIT: usize = 16_384;
 pub(crate) struct TransferRateLimits {
     ips: Mutex<Cooldown<IpAddr>>,
     recipients: Mutex<Cooldown<String>>,
-    redeemed: Mutex<Cooldown<[u8; 32]>>,
 }
 
 impl TransferRateLimits {
@@ -30,30 +29,23 @@ impl TransferRateLimits {
         Self {
             ips: Mutex::new(Cooldown::new(IP_INTERVAL, MAX_KEYS_PER_LIMIT)),
             recipients: Mutex::new(Cooldown::new(RECIPIENT_INTERVAL, MAX_KEYS_PER_LIMIT)),
-            redeemed: Mutex::new(Cooldown::new(Duration::from_secs(300), MAX_KEYS_PER_LIMIT)),
         }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct TransferAdmission {
+pub(crate) struct TransferClient {
     pub(crate) client_ip: IpAddr,
+    pub(crate) request_id: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct TransferAdmission {
     limits: Arc<TransferRateLimits>,
     ip_ready_at: Instant,
 }
 
 impl TransferAdmission {
-    // Cover simultaneous redemptions while the provider converges. Reserve
-    // only verified proofs and never evict a live entry to accept a new one.
-    pub(crate) fn redeem(&self, fingerprint: [u8; 32]) -> bool {
-        self.limits
-            .redeemed
-            .lock()
-            .unwrap()
-            .admit(fingerprint, Instant::now())
-            .is_ok()
-    }
-
     pub(crate) fn check_recipient(&self, address: &str) -> Result<Instant, Response> {
         self.limits
             .recipients
@@ -122,8 +114,11 @@ pub(crate) async fn limit_transfer_ip(
     let admitted = limits.ips.lock().unwrap().admit(ip, Instant::now());
     match admitted {
         Ok(ip_ready_at) => {
-            request.extensions_mut().insert(TransferAdmission {
+            request.extensions_mut().insert(TransferClient {
                 client_ip: ip,
+                request_id: request_id.clone(),
+            });
+            request.extensions_mut().insert(TransferAdmission {
                 limits,
                 ip_ready_at,
             });
@@ -241,6 +236,10 @@ pub(super) struct Cooldown<K> {
 }
 
 impl<K: Clone + Eq + Hash> Cooldown<K> {
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.deadlines.contains_key(key)
+    }
+
     pub(super) fn new(interval: Duration, capacity: usize) -> Self {
         Self {
             interval,
@@ -278,54 +277,6 @@ impl<K: Clone + Eq + Hash> Cooldown<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn transfer_log_contains_only_selected_fields() {
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let output = Buffer::default();
-        let writer = output.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let response = TransferAudit {
-            outcome: "submitted",
-            wallet: "validated-wallet".into(),
-            deploy_id: Some("saved-deploy".into()),
-        }
-        .attach("private-response-body".into_response());
-        tracing::subscriber::with_default(subscriber, || {
-            audit(
-                "server-request-id",
-                Some("203.0.113.9".parse().unwrap()),
-                &response,
-                "invalid_request",
-            );
-        });
-        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-        for expected in [
-            "server-request-id",
-            "203.0.113.9",
-            "validated-wallet",
-            "saved-deploy",
-            "submitted",
-            "status=200",
-        ] {
-            assert!(log.contains(expected));
-        }
-        assert!(!log.contains("private-response-body"));
-    }
 
     #[test]
     fn denied_attempts_do_not_extend_the_window_and_new_keys_wait_at_capacity() {
@@ -402,5 +353,53 @@ mod tests {
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         extend_retry_after(&mut response, retry_at);
         assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+    }
+
+    #[test]
+    fn transfer_log_contains_only_selected_fields() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Buffer::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let response = TransferAudit {
+            outcome: "submitted",
+            wallet: "validated-wallet".into(),
+            deploy_id: Some("saved-deploy".into()),
+        }
+        .attach("private-response-body".into_response());
+        tracing::subscriber::with_default(subscriber, || {
+            audit(
+                "server-request-id",
+                Some("203.0.113.9".parse().unwrap()),
+                &response,
+                "invalid_request",
+            );
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        for expected in [
+            "server-request-id",
+            "203.0.113.9",
+            "validated-wallet",
+            "saved-deploy",
+            "submitted",
+            "status=200",
+        ] {
+            assert!(log.contains(expected));
+        }
+        assert!(!log.contains("private-response-body"));
     }
 }

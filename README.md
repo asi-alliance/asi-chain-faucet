@@ -414,7 +414,7 @@ To run the same checks locally after installing the prerequisites:
 
 ```bash
 (cd server && cargo fmt --all -- --check && cargo test --locked --all-targets)
-(cd web && npm ci --no-audit --no-fund && npm run test:amounts && npm run build && npm run lint)
+(cd web && npm ci --no-audit --no-fund && npm test && npm run build && npm run lint)
 (cd web && ./tests/nginx-proxy-smoke.sh)  # requires Docker with Compose
 ```
 
