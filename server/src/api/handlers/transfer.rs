@@ -28,6 +28,11 @@ use tracing::Instrument;
 // and checksum. Bound the decode work and the stored recipient keys.
 const MAX_VAULT_ADDRESS_LEN: usize = 54;
 
+// Keep the audit outcome aligned with the API's error classification without
+// logging free-form error details or parsing the response body.
+#[derive(Clone)]
+struct ClaimFailure(&'static str, Option<String>);
+
 #[axum::debug_handler]
 pub async fn transfer_handler(
     State(state): State<AppState>,
@@ -117,23 +122,13 @@ pub async fn transfer_handler(
             .into_response(),
         ),
         Err(error) => {
-            let audit = match &error {
-                ClaimError::Busy => record("claim_busy", None),
-                ClaimError::Ineligible => record("claim_ineligible", None),
-                ClaimError::Unavailable(_) => record("claim_unavailable", None),
-                ClaimError::WaitingForFreshDeploy { deploy_id, .. } => {
-                    record("deploy_queue_full", Some(deploy_id.clone()))
-                }
-                ClaimError::RetryDeferred { deploy_id, .. } => {
-                    record("retry_deferred", Some(deploy_id.clone()))
-                }
-                ClaimError::Submission { deploy_id, .. } => {
-                    record("submission_error", Some(deploy_id.clone()))
-                }
-            };
             let mut response = error.into_response();
             extend_retry_after(&mut response, retry_at);
-            audit.attach(response)
+            let ClaimFailure(code, id) = response
+                .extensions_mut()
+                .remove::<ClaimFailure>()
+                .unwrap_or(ClaimFailure("claim_error", None));
+            record(code, id).attach(response)
         }
     }
 }
@@ -204,6 +199,7 @@ impl IntoResponse for ClaimError {
         };
         (
             status,
+            Extension(ClaimFailure(code, None)),
             Json(ErrorResponse::new(code.into(), Some(details.into()))),
         )
             .into_response()
@@ -276,7 +272,8 @@ impl SubmissionError {
         let mut body =
             ErrorResponse::new(self.code.into(), Some(self.details)).with_deploy_id(self.deploy_id);
         body.cause = self.cause;
-        let mut response = (self.status, Json(body)).into_response();
+        let audit = ClaimFailure(self.code, body.deploy_id.clone());
+        let mut response = (self.status, Extension(audit), Json(body)).into_response();
         if let Some(retry_after) = self.retry_after {
             if let Ok(seconds) = HeaderValue::from_str(&retry_after.as_secs().to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, seconds);
@@ -294,12 +291,16 @@ mod tests {
     /// Render a claim failure the way the handler does: status, headers, body.
     async fn render(error: ClaimError) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
         let response = error.into_response();
+        let audit = response.extensions().get::<ClaimFailure>().unwrap().clone();
         let status = response.status();
         let headers = response.headers().clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, headers, serde_json::from_slice(&body).unwrap())
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], audit.0);
+        assert_eq!(body["deploy_id"].as_str(), audit.1.as_deref());
+        (status, headers, body)
     }
 
     #[tokio::test]
