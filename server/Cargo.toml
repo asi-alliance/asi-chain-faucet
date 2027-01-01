@@ -38,6 +38,7 @@ time = { version = "0.3.55", features = ["formatting"] }
 uuid = { version = "1.29.2", features = ["v4"] }
 # Retained at 0.9: the pinned node client graph shares rand 0.9.5.
 rand = "0.9.5"
+sha2 = "0.10.9"
 # Retained at 0.12: node_cli shares reqwest 0.12. Upgrading the direct line in
 # isolation would link two HTTP/TLS stacks. Revisit with the client dependency.
 reqwest = { version = "0.12.28", features = ["json", "rustls-tls"], default-features = false }

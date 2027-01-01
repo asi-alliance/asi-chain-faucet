@@ -34,6 +34,7 @@ async fn monetary_config(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
+        "turnstile_site_key": state.captcha.as_ref().map(|captcha| captcha.site_key()),
         "eligibility_policy": "strict_pre_claim_threshold",
         "native_token_decimals": state.config.native_token_decimals,
         "faucet_amount": state.config.faucet_amount.to_string(),
@@ -105,7 +106,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn balance_cooldown_covers_get_and_head_without_charging_options() {
+    async fn balance_limits_and_read_only_access_without_captcha_configuration() {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_grpc_host = None;
@@ -121,6 +122,7 @@ mod tests {
             std::env::temp_dir().join(format!("faucet-balance-limits-{}", uuid::Uuid::new_v4()));
         let claims = ClaimStore::open(&dir, "balance-test").await.unwrap();
         let router = create_router(AppState {
+            captcha: None,
             config: Arc::new(config),
             node: Arc::new(node),
             claims: Arc::new(claims),
@@ -155,6 +157,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = request(Method::GET, "/config", ip).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(config.get("turnstile_site_key").unwrap().is_null());
+
+        let key = node_cli::utils::CryptoUtils::serialize_public_key(
+            &node_cli::SigningKey::from_hex(&"01".repeat(32))
+                .unwrap()
+                .public_key(),
+            false,
+        );
+        let wallet = node_cli::utils::CryptoUtils::generate_vault_address(&key).unwrap();
+        let payload = serde_json::json!({"to_address": wallet, "captcha_token": "unverified"});
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/transfer")
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo::<SocketAddr>("127.0.0.1:8080".parse().unwrap()))
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let log = response
+            .extensions()
+            .get::<crate::api::middleware::transfer_limits::TransferAudit>()
+            .unwrap();
+        assert_eq!(log.outcome, "captcha_unavailable");
+        assert_eq!(log.wallet, wallet);
+        assert!(log.deploy_id.is_none());
         drop(router);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }

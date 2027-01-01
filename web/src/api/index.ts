@@ -6,6 +6,7 @@ async function fetchMonetaryConfig() {
     if (!response.ok) throw new Error("Faucet amount configuration is unavailable");
     const config = await response.json();
     return {
+        siteKey: typeof config.turnstile_site_key === "string" ? config.turnstile_site_key.trim() : "",
         decimals: validateDecimals(config.native_token_decimals),
         amount: parseAtomic(config.faucet_amount),
         ceiling: parseAtomic(config.eligibility_ceiling),
@@ -71,7 +72,7 @@ export class SubmissionUnknownError extends Error {
     }
 }
 
-export const faucetTokens = async (walletAddress: string): Promise<string> => {
+export const faucetTokens = async (walletAddress: string, captchaToken: string): Promise<string> => {
     const response = await fetch(`${BASE_URL}/transfer`, {
         method: "POST",
         mode: "cors",
@@ -80,7 +81,7 @@ export const faucetTokens = async (walletAddress: string): Promise<string> => {
             "Content-Type": "application/json",
             Accept: "application/json",
         },
-        body: JSON.stringify({ to_address: walletAddress }),
+        body: JSON.stringify({ to_address: walletAddress, captcha_token: captchaToken }),
     });
 
     const data = await response.json();

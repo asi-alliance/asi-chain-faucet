@@ -790,12 +790,51 @@ cargo run
 For API documentation, see [API.md](API.md).  
 For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
+## Claim verification
+
+Every transfer, including resubmission of a pending claim, requires a fresh
+[Cloudflare Turnstile verification](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/).
+Use a dedicated widget for the Faucet website. Set these variables on the API.
+
+| Variable | Value |
+|---|---|
+| `FAUCET_TURNSTILE_SITE_KEY` | Public site key served by `GET /config` |
+| `FAUCET_TURNSTILE_SECRET_KEY` | Matching server secret, kept out of the web build and logs |
+| `FAUCET_TURNSTILE_HOSTNAME` | Exact website hostname registered for the widget, without scheme, path or port |
+
+If any value is missing or blank, the API logs a warning, publishes a null
+site key and rejects transfers with HTTP 503. Balance and deploy status remain
+available. Use HTTPS for the web app. Allow `https://challenges.cloudflare.com`
+in the site's script and frame policies and allow the server to reach Siteverify
+over HTTPS. The AWS WAF feedback widget has its own settings.
+
+Use the [claim request format](API.md#post-transfer). Siteverify receives the
+token and the client IP determined by the transfer limiter. The widget sends
+a SHA-256 digest of the wallet as custom data. The API checks the action,
+hostname and recipient digest. It allows up to 32 concurrent verifications
+per process and waits up to five seconds per verification. A process also
+keeps up to 16,384 successful token fingerprints for five minutes to reject
+concurrent replays. A full table refuses further proofs until space is available.
+The table is local and resets on restart. The signed claim journal stays separate.
+
+### Transfer logs
+
+The `asi_faucet::claim` tracing target emits an info event at the end of each
+transfer request. Keep the info level enabled. Each event includes `request_id`,
+`client_ip`, `wallet`, `deploy_id`, `outcome` and HTTP `status`. Early rejections
+leave unavailable fields empty. A submitted deploy can still fail on chain.
+Only a validated address is recorded. Do not log request bodies, tokens, signed
+deploys or raw forwarding headers. Restrict log access to operators, configure
+rotation and set a short retention period for these linked IP and wallet records.
+Check the [trusted proxy settings](#client-ip-behind-a-reverse-proxy) before
+relying on client attribution.
+
 ## Transfer rate limits
 
 Each Faucet process admits one `POST /transfer` every 15 seconds per client IP
 and one every 30 seconds per valid recipient address. The IP limit applies
 before body size and JSON checks. The recipient limit applies after vault
-address validation and before any claim storage or node operation. Both are
+address and CAPTCHA validation and before any claim storage or node operation. Both are
 independent of the balance ceiling.
 
 A limited request returns HTTP 429 with `Retry-After` in whole seconds.

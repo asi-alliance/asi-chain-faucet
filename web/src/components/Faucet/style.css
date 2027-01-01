@@ -11,9 +11,22 @@
 
 .faucet-with-balance {
     display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
     align-items: center;
     justify-content: space-between;
     margin-bottom: 0.625rem;
+}
+
+.faucet-initiator {
+    flex: 1 1 19rem;
+    min-width: 0;
+}
+
+.claim-verification {
+    display: grid;
+    gap: 0.625rem;
+    margin-top: 0.625rem;
 }
 
 .faucet-success {

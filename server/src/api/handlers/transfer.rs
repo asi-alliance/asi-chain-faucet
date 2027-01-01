@@ -1,9 +1,10 @@
 use crate::{
     api::{
-        middleware::transfer_limits::{extend_retry_after, TransferAdmission},
-        models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+        middleware::transfer_limits::{extend_retry_after, TransferAdmission, TransferAudit},
+        models::{ErrorResponse, TransferRequest, TransferResponse},
     },
     services::{
+        captcha::CaptchaError,
         claims::ClaimError,
         node_cli::{temporary_admission_refusal, NotSubmitted, QueueCause},
     },
@@ -27,41 +28,105 @@ pub async fn transfer_handler(
     State(state): State<AppState>,
     Extension(admission): Extension<TransferAdmission>,
     RequestJson(request): RequestJson<TransferRequest>,
-) -> ApiResult<TransferResponse> {
+) -> Response {
     if request.to_address.len() > MAX_VAULT_ADDRESS_LEN {
-        return Err((
+        return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::validation_error(
                 "Vault address is too long.",
             )),
         )
-            .into_response());
+            .into_response();
     }
-    VaultAddress::parse(&request.to_address).map_err(|error| {
-        (
+    if let Err(error) = VaultAddress::parse(&request.to_address) {
+        return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::validation_error(&error)),
         )
-            .into_response()
-    })?;
-    let retry_at = admission.check_recipient(&request.to_address)?;
-    let deploy_id = state
+            .into_response();
+    }
+
+    let wallet = request.to_address;
+    let record = |outcome, deploy_id| TransferAudit {
+        wallet: wallet.clone(),
+        deploy_id,
+        outcome,
+    };
+    // No recipient cooldown, journal operation, node query or signature
+    // until the proof for this wallet has been accepted.
+    let verification = match &state.captcha {
+        Some(captcha) => {
+            captcha
+                .verify(
+                    request.captcha_token.as_deref(),
+                    &wallet,
+                    admission.client_ip,
+                )
+                .await
+        }
+        None => Err(CaptchaError::Unavailable),
+    };
+    let failure = match verification {
+        Ok(digest) if admission.redeem(digest) => None,
+        Ok(_) | Err(CaptchaError::Invalid) => Some((
+            StatusCode::FORBIDDEN,
+            "captcha_invalid",
+            "Complete a fresh verification for this address.",
+        )),
+        Err(CaptchaError::Unavailable) => Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "captcha_unavailable",
+            "Verification is unavailable. Try again later.",
+        )),
+    };
+    if let Some((status, code, details)) = failure {
+        let response = (
+            status,
+            Json(ErrorResponse::new(code.into(), Some(details.into()))),
+        )
+            .into_response();
+        return record(code, None).attach(response);
+    }
+    let retry_at = match admission.check_recipient(&wallet) {
+        Ok(deadline) => deadline,
+        Err(response) => return record("recipient_rate_limited", None).attach(response),
+    };
+    let claim = state
         .claims
         .claim(
             state.node.as_ref(),
-            &request.to_address,
+            &wallet,
             &state.config.faucet_amount,
             &state.config.faucet_max_balance,
         )
-        .await
-        .map_err(|error| {
+        .await;
+    match claim {
+        Ok(id) => record("submitted", Some(id.clone())).attach(
+            Json(TransferResponse {
+                deploy_id: Some(id),
+            })
+            .into_response(),
+        ),
+        Err(error) => {
+            let audit = match &error {
+                ClaimError::Busy => record("claim_busy", None),
+                ClaimError::Ineligible => record("claim_ineligible", None),
+                ClaimError::Unavailable(_) => record("claim_unavailable", None),
+                ClaimError::WaitingForFreshDeploy { deploy_id, .. } => {
+                    record("deploy_queue_full", Some(deploy_id.clone()))
+                }
+                ClaimError::RetryDeferred { deploy_id, .. } => {
+                    record("retry_deferred", Some(deploy_id.clone()))
+                }
+                ClaimError::Submission { deploy_id, .. } => {
+                    record("submission_error", Some(deploy_id.clone()))
+                }
+            };
             let mut response = error.into_response();
             extend_retry_after(&mut response, retry_at);
-            response
-        })?;
-    Ok(Json(TransferResponse {
-        deploy_id: Some(deploy_id),
-    }))
+            audit.attach(response)
+        }
+    }
 }
 
 impl IntoResponse for ClaimError {

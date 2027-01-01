@@ -8,6 +8,7 @@ use crate::{
     config::AppConfig,
     services::{
         alerts::AlertService,
+        captcha::ClaimCaptcha,
         claims::ClaimStore,
         metrics::{spawn_log_reporter, Metrics},
         node_cli::NodeCliService,
@@ -16,6 +17,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) captcha: Option<Arc<ClaimCaptcha>>,
     pub config: Arc<AppConfig>,
     pub start_time: Instant,
     pub node: Arc<NodeCliService>,
@@ -48,6 +50,7 @@ impl Application {
         );
 
         let state = AppState {
+            captcha: ClaimCaptcha::from_env()?.map(Arc::new),
             config: Arc::new(config.clone()),
             start_time: Instant::now(),
             node: Arc::new(NodeCliService::new(

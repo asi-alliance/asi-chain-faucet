@@ -145,14 +145,14 @@ impl AppConfig {
         })
     }
 
-    fn parse_env_non_empty(name: &str) -> Option<String> {
+    pub(crate) fn parse_env_non_empty(name: &str) -> Option<String> {
         env::var(name)
             .ok()
             .map(|val| val.trim().to_string())
             .filter(|val| !val.is_empty())
     }
 
-    fn parse_env_secret(name: &str) -> Option<Secret> {
+    pub(crate) fn parse_env_secret(name: &str) -> Option<Secret> {
         Self::parse_env_non_empty(name).map(Secret::new)
     }
 

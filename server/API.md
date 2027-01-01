@@ -39,8 +39,8 @@ application errors omit both fields.
 
 Framework responses can use a different body. The API limits request bodies
 to 1 MiB. For `POST /transfer`, malformed JSON returns 400, an unsupported
-or missing JSON content type returns 415, and JSON with missing or
-wrongly typed fields returns 422.
+or missing JSON content type returns 415, and a missing address or
+wrongly typed fields return 422. A missing proof is handled by the verifier.
 
 ---
 
@@ -54,6 +54,7 @@ defaults of 10,000 ASI per claim and a 20,000 ASI ceiling at 18 decimals.
 ```json
 {
   "eligibility_policy": "strict_pre_claim_threshold",
+  "turnstile_site_key": "public-widget-site-key",
   "native_token_decimals": 18,
   "faucet_amount": "10000000000000000000000",
   "eligibility_ceiling": "20000000000000000000000"
@@ -62,6 +63,8 @@ defaults of 10,000 ASI per claim and a 20,000 ASI ceiling at 18 decimals.
 
 `faucet_amount` and `eligibility_ceiling` are decimal strings in atomic units.
 The recipient's pre-claim balance must be strictly below the ceiling.
+`turnstile_site_key` is null when [verification](CONFIGURATION.md#claim-verification)
+is unavailable due to missing configuration.
 
 ### POST /transfer
 
@@ -71,6 +74,12 @@ client IP every 15 seconds and one per recipient every 30 seconds. Each limit
 applies across changes to the other key. See the [proxy configuration](CONFIGURATION.md#client-ip-behind-a-reverse-proxy)
 for how the server determines the client IP.
 
+Use a new Turnstile token for every attempt. Set the widget action to
+`faucet_claim` and `cData` to the lowercase hexadecimal SHA-256 digest of
+the exact UTF-8 `to_address` value. The backend checks both values and the
+configured website hostname before reserving a claim. A verification failure
+does not consume the recipient cooldown. The IP limit applies first.
+
 **Request:**
 
 ```http
@@ -78,7 +87,8 @@ POST /transfer HTTP/1.1
 Content-Type: application/json
 
 {
-  "to_address": "1111222222222222222222222222222222222222"
+  "to_address": "<recipient-vault-address>",
+  "captcha_token": "<fresh-widget-token>"
 }
 ```
 
@@ -87,6 +97,7 @@ Content-Type: application/json
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | to_address | string | Yes | Base58 vault address, 40–54 characters, with a valid prefix and checksum |
+| captcha_token | string | Yes | Single-use Turnstile proof for this recipient, up to 2,048 ASCII characters |
 
 **Success Response (200 OK):**
 
@@ -463,12 +474,10 @@ Use your recipient's vault address in the balance and transfer requests.
 curl http://localhost:40470/balance/1111222222222222222222222222222222222222
 ```
 
-**2. Request tokens:**
-```bash
-curl -X POST http://localhost:40470/transfer \
-  -H "Content-Type: application/json" \
-  -d '{"to_address":"1111222222222222222222222222222222222222"}'
-```
+**2. Request tokens**
+
+Complete the verification in the Faucet form and submit the claim. Save the
+`deploy_id` returned by [the transfer endpoint](#post-transfer) for polling.
 
 **3. Check deploy status:**
 ```bash
@@ -482,6 +491,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | HTTP Status | Error Type | Description |
 |-------------|------------|-------------|
 | 400 | `Validation Error` / `claim_ineligible` | Invalid input or balance at or above the eligibility ceiling. Malformed JSON can also return 400. |
+| 403 | `captcha_invalid` | Missing, invalid, expired, reused or mismatched proof. Complete a new verification. |
 | 408 | Request Timeout | Deploy status query exceeded its 7 second route timeout |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 413 | Payload Too Large | Request body exceeds the 1 MiB limit |
@@ -490,6 +500,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | 429 | `ip_rate_limited`, `recipient_rate_limited`, or `balance_ip_rate_limited` | The request hit the transfer or public balance limit |
 | 500 | `Internal Server Error` | Deploy status query failed |
 | 502 | See [POST /transfer](#post-transfer) | Permanent submission refusal or unknown submission outcome |
+| 503 | `captcha_unavailable` | Missing configuration, verifier capacity exhausted or verifier unavailable |
 | 503 | See [POST /transfer](#post-transfer) and [GET /balance](#get-balanceaddress) | Claim, submission, or public balance temporarily unavailable |
 
 ---

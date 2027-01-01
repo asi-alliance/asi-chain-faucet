@@ -12,6 +12,7 @@ import { formatDisplayAtomic, isEligible } from "@utils/amounts";
 import ValidationMessagesList from "@components/ValidationMessagesList";
 import { FaucetCoins } from "@utils/constants";
 import { type ReactElement, useEffect, useState } from "react";
+import ClaimButton from "./ClaimButton";
 import "./style.css";
 
 export interface IFaucetProps {
@@ -114,12 +115,12 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
     const canClaim = !hasPendingClaim && (canRetryClaim || preview?.kind === "unavailable" ||
         (preview?.kind === "ready" && preview.eligible));
 
-    const faucet = async (): Promise<void> => {
+    const faucet = async (captchaToken: string): Promise<void> => {
         if (!canClaim || claimResult?.kind === "submitting") return;
         setClaimResult({ address, kind: "submitting" });
 
         try {
-            const deployId = await faucetTokens(address);
+            const deployId = await faucetTokens(address, captchaToken);
             if (!deployId) throw new Error("Unable to acquire a deploy ID. Please try again.");
 
             startTransactionPolling(deployId);
@@ -185,9 +186,10 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                                     </button>
                                 </>
                             )}
-                            <button onClick={faucet} disabled={!canClaim} aria-disabled={!canClaim}>
-                                {canRetryClaim ? "RETRY CLAIM" : "FAUCET"}
-                            </button>
+                            {canClaim ? (
+                                <ClaimButton key={address} address={address}
+                                    label={canRetryClaim ? "RETRY CLAIM" : "FAUCET"} submit={faucet} />
+                            ) : <button type="button" disabled>FAUCET</button>}
                         </div>
                     </div>
                 )}
