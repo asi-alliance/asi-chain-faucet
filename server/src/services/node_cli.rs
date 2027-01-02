@@ -3561,8 +3561,8 @@ mod claim_tests {
         let amount = num_bigint::BigUint::from(10_u8);
         assert!(matches!(
             claims.claim(&node, "recipient", &amount, &amount).await,
-            Err(crate::services::claims::ClaimError::Unavailable(error))
-                if error.to_string().contains("original network identity")
+            Err(crate::services::claims::ClaimError::Unavailable { error, deploy_id: Some(saved_id) })
+                if saved_id == id && error.to_string().contains("original network identity")
         ));
         assert_eq!(std::fs::read(path).unwrap(), journal);
         observer.abort();

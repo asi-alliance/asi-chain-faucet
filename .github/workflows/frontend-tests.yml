@@ -67,5 +67,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build Compose stack and call /api/config through Nginx
+      - name: Check CAPTCHA build settings and Nginx forwarding
         run: ./web/tests/nginx-proxy-smoke.sh

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CaptchaCancelledError, fetchClaim } from "../src/utils/captchaFetch.ts";
+import { CaptchaCancelledError, createPendingClaim, fetchClaim } from "../src/utils/captchaFetch.ts";
 
 const keys = { API_KEY: "fixture", JSAPI_URL: "https://captcha.example/jsapi.js" };
 const post = {
@@ -10,8 +10,8 @@ const post = {
     body: JSON.stringify({ to_address: "wallet" }),
 };
 
-function browser(t, result = Response.json({ deploy_id: "saved" })) {
-    const controller = new AbortController();
+function browser(t, { result = Response.json({ deploy_id: "saved" }), retryDeployId } = {}) {
+    const attempt = createPendingClaim(retryDeployId);
     const requests = [];
     let dialog;
     let puzzle;
@@ -54,8 +54,8 @@ function browser(t, result = Response.json({ deploy_id: "saved" })) {
         assert.ok(!dialog?.isConnected);
     });
     return {
-        requests, controller,
-        claim: (settings = keys) => fetchClaim("/transfer", post, controller.signal, settings),
+        requests, attempt,
+        claim: (settings = keys) => fetchClaim("/transfer", post, attempt.signal, settings),
         get puzzle() { return puzzle; },
         get dialog() { return dialog; },
     };
@@ -91,7 +91,7 @@ test("each attempt waits for CAPTCHA and submits the wallet exactly once", async
 
 for (const [name, stop, expected] of [
     ["cancel", app => app.dialog.dispatchEvent(new Event("cancel")), CaptchaCancelledError],
-    ["wallet change", app => app.controller.abort(), CaptchaCancelledError],
+    ["wallet change", app => app.attempt.cancel(), CaptchaCancelledError],
     ["empty token", app => app.puzzle.onSuccess(""), /verification failed/],
     ["SDK error", app => app.puzzle.onError(new Error("private")), /verification failed/],
     ["timeout", app => app.puzzle.onPuzzleTimeout(), /timeout/],
@@ -107,8 +107,40 @@ for (const [name, stop, expected] of [
     });
 }
 
+test("finalization cancels a retry awaiting CAPTCHA even with a late success", async (t) => {
+    const app = browser(t, { retryDeployId: "original" });
+    const request = app.claim();
+    await Promise.resolve();
+    app.attempt.onFinalized("original");
+    app.puzzle.onSuccess("stale");
+    await assert.rejects(request, CaptchaCancelledError);
+    assert.deepEqual(app.requests, []);
+});
+
+test("finalization between puzzle success and dispatch prevents a fresh payout", async (t) => {
+    const app = browser(t, { retryDeployId: "original" });
+    const request = app.claim();
+    await Promise.resolve();
+    app.puzzle.onSuccess("token");
+    app.attempt.onFinalized("original");
+    await assert.rejects(request, CaptchaCancelledError);
+    assert.deepEqual(app.requests, []);
+});
+
+for (const retryId of [undefined, "original"]) {
+    test(`unrelated finalization leaves a ${retryId ? "retry" : "new claim"} active`, async (t) => {
+        const app = browser(t, { retryDeployId: retryId });
+        const request = app.claim();
+        await Promise.resolve();
+        app.attempt.onFinalized("other");
+        app.puzzle.onSuccess("token");
+        assert.equal((await request).status, 200);
+        assert.equal(app.requests.length, 1);
+    });
+}
+
 test("an expired verification never triggers an automatic transfer retry", async (t) => {
-    const app = browser(t, new Response(null, { status: 405 }));
+    const app = browser(t, { result: new Response(null, { status: 405 }) });
     const request = app.claim();
     await Promise.resolve();
     app.puzzle.onSuccess("token");

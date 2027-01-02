@@ -245,6 +245,19 @@ export const getCaptchaFetch = () => {
     return createCaptchaFetchHandler({ ...keys, captchaContainerId: "captcha-modal-container" });
 };
 
+// Keep the retry target while the form temporarily shows "submitting".
+// Polling can finish before the user solves the puzzle.
+export function createPendingClaim(retryDeployId?: string) {
+    const controller = new AbortController();
+    return {
+        signal: controller.signal,
+        cancel: () => controller.abort(),
+        onFinalized(deployId: string) {
+            if (retryDeployId && deployId === retryDeployId) controller.abort();
+        },
+    };
+}
+
 export async function fetchClaim(
     url: string,
     init: RequestInit,

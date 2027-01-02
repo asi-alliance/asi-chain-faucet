@@ -179,10 +179,12 @@ A rate-limited request returns HTTP 429 with `Retry-After` and omits
 |---|---|---|
 | 400 | `claim_ineligible` | Balance is at or above the pre-claim eligibility ceiling |
 | 400 | `invalid_forwarded_for` | A trusted proxy supplied an invalid forwarded IP header |
+| 403 | `captcha_invalid` | The API could not confirm CAPTCHA verification |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 429 | `ip_rate_limited` | Client IP request cadence or IP limit capacity |
 | 429 | `recipient_rate_limited` | Recipient request cadence or recipient limit capacity |
 | 503 | `claim_unavailable` | Claim capacity, balance, reconciliation, preparation or journal storage is unavailable |
+| 503 | `captcha_unavailable` | The API lacks [claim verification settings](CONFIGURATION.md#claim-verification) |
 | 503 | `deploy_pool_busy`, `deploy_admission_busy`, `invalid_deploy_window` | Temporary admission refusal |
 | 503 | `deploy_queue_full` (queue full), `node_unavailable`, `deploy_queue_stopped` | Queue capacity or availability refusal |
 | 503 | `deploy_queue_full` (deployer share full) | Queue holds too many of the faucet's deploys |

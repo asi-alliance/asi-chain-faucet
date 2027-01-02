@@ -9,10 +9,10 @@ import {
     SubmissionUnknownError,
 } from "@api/index";
 import { formatDisplayAtomic, isEligible } from "@utils/amounts";
-import { CaptchaCancelledError } from "@utils/captchaFetch";
+import { CaptchaCancelledError, createPendingClaim } from "@utils/captchaFetch";
 import ValidationMessagesList from "@components/ValidationMessagesList";
 import { FaucetCoins } from "@utils/constants";
-import { type ReactElement, useEffect, useRef, useState } from "react";
+import { type ReactElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "./style.css";
 
 export interface IFaucetProps {
@@ -44,9 +44,12 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
     const [balanceAttempt, setBalanceAttempt] = useState(0);
     const [elapsedRetryAt, setElapsedRetryAt] = useState(0);
     const [claimResult, setClaimResult] = useState<ClaimResult | null>(null);
-    const pendingClaim = useRef<AbortController | null>(null);
+    const pendingClaim = useRef<ReturnType<typeof createPendingClaim> | null>(null);
 
-    useEffect(() => () => pendingClaim.current?.abort(), [address]);
+    useLayoutEffect(() => () => pendingClaim.current?.cancel(), [address]);
+    useLayoutEffect(() => {
+        pendingClaim.current?.onFinalized(finalizedTransactionHash);
+    }, [finalizedTransactionHash]);
 
     useEffect(() => {
         if (!address) return;
@@ -120,12 +123,12 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
 
     const faucet = async (): Promise<void> => {
         if (!canClaim || pendingClaim.current) return;
-        const controller = new AbortController();
-        pendingClaim.current = controller;
+        const attempt = createPendingClaim(canRetryClaim ? claimDeployId : undefined);
+        pendingClaim.current = attempt;
         setClaimResult({ address, kind: "submitting" });
 
         try {
-            const deployId = await faucetTokens(address, controller.signal);
+            const deployId = await faucetTokens(address, attempt.signal);
             if (!deployId) throw new Error("Unable to acquire a deploy ID. Please try again.");
 
             startTransactionPolling(deployId);

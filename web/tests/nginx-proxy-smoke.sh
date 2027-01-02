@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Smoke-test the container proxy without the Rust backend or chain access.
 # A stub backend listens on a non-default port; the web image is built through
-# Compose and must forward GET /api/config to the stub's GET /config.
+# Compose and must forward configuration reads and verified claim attempts.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 web_dir="$(cd "$script_dir/.." && pwd)"
@@ -31,6 +31,9 @@ stub_pid=""
 export COMPOSE_PROJECT_NAME="$project_name"
 export FAUCET_WEB_CONTAINER_NAME="$container_name"
 export WEB_PORT="$frontend_port"
+# Public SDK fixtures only. No real WAF token, rule or API credentials.
+export VITE_JSAPI_URL="https://captcha.example.test/jsapi.js"
+export VITE_CAPTCHA_TOKEN="smoke-public-api-key"
 # Include a trailing slash to verify that the entrypoint normalizes it; nginx
 # must still request /config from the stub, not //config.
 export FAUCET_API_ORIGIN="http://host.docker.internal:${backend_port}/"
@@ -89,6 +92,20 @@ expected_host = f"host.docker.internal:{port}"
 
 
 class BackendHandler(SimpleHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/transfer":
+            self.send_error(404)
+            return
+        forwarded = self.headers.get_all("X-Forwarded-For", [])
+        if len(forwarded) != 1 or not forwarded[0].startswith("192.0.2.10, "):
+            self.send_error(400)
+            return
+        if self.headers.get_all("X-Amzn-Waf-Faucet-Captcha") != ["ab" * 32]:
+            self.send_error(403)
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
         if self.path == "/config" and self.headers.get("Host") != expected_host:
             self.send_error(421, f"Expected upstream Host: {expected_host}")
@@ -162,4 +179,24 @@ if ! grep -Fq '"GET /config HTTP/1.1" 200' "$stub_dir/backend.log"; then
     exit 1
 fi
 
-echo "Nginx proxy smoke test passed: /api/config -> ${FAUCET_API_ORIGIN%/}/config"
+# Check the actual bundle produced by Compose, including both public build args.
+for setting in "$VITE_JSAPI_URL" "$VITE_CAPTCHA_TOKEN"; do
+    (cd "$web_dir" && docker compose exec -T asi-chain-faucet sh -c \
+        'grep -Fq "$1" assets/*.js' sh "$setting")
+done
+
+# Simulate ingress immediately upstream of Nginx. The proxy must preserve the
+# verified marker and append its peer to XFF, and never supply a missing marker.
+transfer_status() {
+    curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+        -H 'X-Forwarded-For: 192.0.2.10' -H 'Content-Type: application/json' \
+        --data '{"to_address":"fixture"}' "$@" "${proxy_url}/api/transfer"
+}
+marker="$(printf 'ab%.0s' {1..32})"
+if [[ "$(transfer_status -H 'X-Aws-Waf-Token: browser-token')" != 403 ]] ||
+   [[ "$(transfer_status -H "X-Amzn-Waf-Faucet-Captcha: $marker")" != 204 ]]; then
+    echo "Unexpected CAPTCHA marker or forwarding chain at the stub backend" >&2
+    exit 1
+fi
+
+echo "Nginx proxy smoke test passed for /api/config and /api/transfer"

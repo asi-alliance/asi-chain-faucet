@@ -60,8 +60,8 @@ checked by actual requests.
 
 ### Startup and Transfer Settings
 
-`PRIVATE_KEY` is required at startup. The validator arrays below must be set
-correctly for transfers to succeed.
+`PRIVATE_KEY` is required at startup. Transfers require the validator arrays
+below and [claim verification](#claim-verification), including trusted proxy settings.
 
 #### PRIVATE_KEY
 
@@ -792,14 +792,58 @@ For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Claim verification
 
-The API requires a trusted CAPTCHA result for each transfer. Keep
-`FAUCET_WAF_CAPTCHA_SECRET` private to the verifier and the API. Its format is
-32 random bytes encoded as 64 lowercase hexadecimal characters. An absent or
-malformed value disables claims. Read operations remain available.
+Configure all three parts before enabling claims on a new installation or
+upgrade. A feedback CAPTCHA alone does not protect the transfer route.
+The form opens a puzzle for each attempt. WAF checks the browser session
+within its [immunity period](https://docs.aws.amazon.com/waf/latest/developerguide/waf-tokens-immunity-times.html).
+This check does not bind a token to a specific wallet.
+
+1. **API and proxy.** Generate 32 random bytes and encode them as 64 lowercase
+   hexadecimal characters. Supply this value as `FAUCET_WAF_CAPTCHA_SECRET`
+   to the API at startup and as the WAF rule value below. Keep it out of the
+   browser, images, logs and source control. Restrict access to the WAF rule
+   configuration. Set `FAUCET_TRUSTED_PROXY_IPS` to the immediate socket peers
+   and [configure `FAUCET_X_FORWARDED_FOR_HOPS`](#client-ip-behind-a-reverse-proxy).
+   Restrict the origin to the verified ingress path. Preserve the WAF marker
+   unchanged. Forward one `X-Forwarded-For` chain and count each address
+   appended by a trusted hop, including the bundled Nginx proxy.
+2. **AWS WAF.** On the web ACL serving the transfer URL, first block incoming
+   client headers with the `x-amzn-waf-` prefix. Before any terminating allow
+   rule, match the Faucet host and `POST /api/transfer` (or `POST /transfer`
+   if WAF sees the path after rewriting). Exclude reads and `OPTIONS`.
+   Set the [CAPTCHA action](https://docs.aws.amazon.com/waf/latest/APIReference/API_CaptchaAction.html)
+   and add a single entry to `Action.Captcha.CustomRequestHandling.InsertHeaders`
+   with name `faucet-captcha` and the shared value. [WAF adds the prefix](https://docs.aws.amazon.com/waf/latest/developerguide/customizing-the-incoming-request.html)
+   to produce `x-amzn-waf-faucet-captcha` on successful verification. Include
+   that header in any origin forwarding allowlist. Never set a static marker
+   on the proxy or a default allow action.
+3. **Website.** Build with `VITE_JSAPI_URL` set to the AWS WAF CAPTCHA script
+   URL and `VITE_CAPTCHA_TOKEN` set to the public encrypted API key for the
+   website domain. Export both before `docker compose up --build` or
+   `npm run build`. Serve over HTTPS. Allow the [WAF SDK origins](https://docs.aws.amazon.com/waf/latest/developerguide/waf-javascript-api-csp.html)
+   in the site's content security policy. If the API uses a different domain,
+   configure the web ACL token domain list and allow `X-Aws-Waf-Token` on
+   preflight. Rebuild the website when these public settings change.
+
+**Before rollout**, use a staging route with a test recipient and a stub
+validator. Check that reads and preflights work without a puzzle. A fresh
+session sending a transfer without a token should receive HTTP 405 from
+WAF before the request reaches the API.
+Complete the puzzle in the form and confirm one submission and the expected
+client IP in the audit event. Exercise a pending retry and confirm the same
+deploy ID. If the deploy finalizes during the puzzle, the form must close
+it without another POST. The local proxy smoke test simulates the WAF marker
+and cannot validate the deployed web ACL.
+
+The API returns HTTP 503 `captcha_unavailable` for a missing or malformed
+secret or an empty trusted proxy list. HTTP 403 `captcha_invalid` indicates
+an untrusted peer, missing forwarding chain or invalid, absent or duplicate
+marker. Read operations remain available.
 
 The `asi_faucet::claim` tracing target records the request ID, client IP,
 validated wallet, deploy ID when known, outcome and HTTP status. Early
-rejections leave unavailable fields empty. A `submitting` event records
+rejections leave unavailable fields empty. A failed observer check retains
+the verified journal ID in the audit event only. A `submitting` event records
 the signed deploy ID before submission. It does not imply finalization.
 Restrict access to these linked IP and wallet records.
 

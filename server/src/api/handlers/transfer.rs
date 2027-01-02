@@ -127,23 +127,26 @@ pub async fn transfer_handler(
 
 impl IntoResponse for ClaimError {
     fn into_response(self) -> Response {
-        let (status, code, details) = match self {
+        let (status, code, details, audit_deploy_id) = match self {
             ClaimError::Busy => (
                 StatusCode::CONFLICT,
                 "claim_busy",
                 "A claim for this address is being processed. Retry shortly.",
+                None,
             ),
             ClaimError::Ineligible => (
                 StatusCode::BAD_REQUEST,
                 "claim_ineligible",
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
+                None,
             ),
-            ClaimError::Unavailable(error) => {
+            ClaimError::Unavailable { error, deploy_id } => {
                 tracing::error!(%error, "Claim could not be reconciled or persisted");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "claim_unavailable",
                     "Claim unavailable. Any existing reservation is retained; retry later.",
+                    deploy_id,
                 )
             }
             ClaimError::WaitingForFreshDeploy {
@@ -191,7 +194,7 @@ impl IntoResponse for ClaimError {
         };
         (
             status,
-            Extension(ClaimFailure(code, None)),
+            Extension(ClaimFailure(code, audit_deploy_id)),
             Json(ErrorResponse::new(code.into(), Some(details.into()))),
         )
             .into_response()
@@ -311,9 +314,7 @@ mod tests {
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
             ),
             (
-                ClaimError::Unavailable(anyhow::anyhow!(
-                    "journal fsync failed for /srv/faucet/claims"
-                )),
+                anyhow::anyhow!("journal fsync failed for /srv/faucet/claims").into(),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "claim_unavailable",
                 "Claim unavailable. Any existing reservation is retained; retry later.",
@@ -331,6 +332,25 @@ mod tests {
             assert!(body.get("deploy_id").is_none());
             assert!(headers.get(header::RETRY_AFTER).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_id_is_for_audit_only() {
+        let response = ClaimError::Unavailable {
+            error: anyhow::anyhow!("observer offline"),
+            deploy_id: Some("saved-deploy".into()),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let audit = response.extensions().get::<ClaimFailure>().unwrap();
+        assert_eq!(audit.0, "claim_unavailable");
+        assert_eq!(audit.1.as_deref(), Some("saved-deploy"));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "claim_unavailable");
+        assert!(body.get("deploy_id").is_none());
     }
 
     #[tokio::test]
