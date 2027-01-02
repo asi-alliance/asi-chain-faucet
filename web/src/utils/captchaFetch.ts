@@ -7,7 +7,7 @@ type CaptchaSdk = {
             dynamicWidth: boolean;
             skipTitle: boolean;
             onLoad: () => void;
-            onSuccess: () => void;
+            onSuccess: (wafToken: string) => void;
             onError: (error: unknown) => void;
             onPuzzleTimeout: () => void;
         }): void;
@@ -70,10 +70,11 @@ const loadCaptcha = (scriptUrl: string): Promise<Required<CaptchaSdk>> => {
 };
 
 const createCaptchaFetchHandler = (
-    { API_KEY, JSAPI_URL, captchaContainerId }: {
+    { API_KEY, JSAPI_URL, captchaContainerId, pendingClaim }: {
         API_KEY: string;
         JSAPI_URL: string;
-        captchaContainerId: string;
+        captchaContainerId?: string;
+        pendingClaim?: AbortSignal;
     }
 ): CaptchaFetch => async (path, init) => {
     const dialog = document.createElement("dialog");
@@ -157,7 +158,8 @@ const createCaptchaFetchHandler = (
         visibility: "hidden",
     });
     dialog.append(loader, header, puzzle);
-    (document.getElementById(captchaContainerId) ?? document.body).append(dialog);
+    const container = captchaContainerId ? document.getElementById(captchaContainerId) : null;
+    (container ?? document.body).append(dialog);
 
     const spin = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
         ? undefined
@@ -167,14 +169,17 @@ const createCaptchaFetchHandler = (
         });
 
     let integration: Required<CaptchaSdk>["AwsWafIntegration"];
+    let cancel: (() => void) | undefined;
     try {
         integration = await new Promise<Required<CaptchaSdk>["AwsWafIntegration"]>((resolve, reject) => {
-            const cancel = () => reject(new CaptchaCancelledError());
+            cancel = () => reject(new CaptchaCancelledError());
+            if (pendingClaim?.aborted) return cancel();
+            pendingClaim?.addEventListener("abort", cancel, { once: true });
             closeButton.addEventListener("click", cancel);
             dialog.addEventListener("close", cancel);
             dialog.addEventListener("cancel", (event) => {
                 event.preventDefault();
-                cancel();
+                cancel?.();
             });
             dialog.showModal();
 
@@ -198,13 +203,20 @@ const createCaptchaFetchHandler = (
                             closeButton.focus();
                         }
                     },
-                    onSuccess: () => resolve(AwsWafIntegration),
-                    onError: reject,
+                    onSuccess: (token) => {
+                        if (!token?.trim()) {
+                            reject(new Error("CAPTCHA verification failed."));
+                            return;
+                        }
+                        resolve(AwsWafIntegration);
+                    },
+                    onError: () => reject(new Error("CAPTCHA verification failed.")),
                     onPuzzleTimeout: () => reject(new Error("CAPTCHA timeout")),
                 });
             }).catch(reject);
         });
     } finally {
+        if (cancel) pendingClaim?.removeEventListener("abort", cancel);
         spin?.cancel();
         if (dialog.open) {
             dialog.close();
@@ -212,25 +224,41 @@ const createCaptchaFetchHandler = (
         dialog.remove();
     }
 
+    // Cancel a stale puzzle, but never interrupt a transfer already submitted.
+    if (pendingClaim?.aborted) throw new CaptchaCancelledError();
     return integration.fetch(path, init);
 };
 
-export const getCaptchaFetch = () => {
-    const keys = {
-        JSAPI_URL: import.meta.env.VITE_JSAPI_URL,
-        CAPTCHA_TOKEN: import.meta.env.VITE_CAPTCHA_TOKEN
-    }
+const captchaSettings = () => ({
+    JSAPI_URL: import.meta.env.VITE_JSAPI_URL?.trim(),
+    API_KEY: import.meta.env.VITE_CAPTCHA_TOKEN?.trim(),
+});
 
-    if (!keys.CAPTCHA_TOKEN || !keys.JSAPI_URL) {
+// Feedback remains optional. Claims always require a completed puzzle.
+export const getCaptchaFetch = () => {
+    const keys = captchaSettings();
+    if (!keys.API_KEY || !keys.JSAPI_URL) {
         console.warn("Captcha configuration is not provided");
         return fetch;
     }
 
-    const captchaFetch = createCaptchaFetchHandler({
-        API_KEY: keys.CAPTCHA_TOKEN,
-        JSAPI_URL: keys.JSAPI_URL,
-        captchaContainerId: "captcha-modal-container",
-    });
+    return createCaptchaFetchHandler({ ...keys, captchaContainerId: "captcha-modal-container" });
+};
 
-    return captchaFetch;
+export async function fetchClaim(
+    url: string,
+    init: RequestInit,
+    pendingClaim: AbortSignal,
+    keys: { API_KEY?: string; JSAPI_URL?: string } = captchaSettings(),
+): Promise<Response> {
+    const { API_KEY, JSAPI_URL } = keys;
+    if (!API_KEY?.trim() || !JSAPI_URL?.trim()) {
+        throw new Error("CAPTCHA is unavailable. Please try again later.");
+    }
+    const verifiedFetch = createCaptchaFetchHandler({ API_KEY, JSAPI_URL, pendingClaim });
+    const response = await verifiedFetch(url, init);
+    if (response.status === 405 || response.headers.get("x-amzn-waf-action") === "challenge") {
+        throw new Error("CAPTCHA expired. Please complete verification again.");
+    }
+    return response;
 }

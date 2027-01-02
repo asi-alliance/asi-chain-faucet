@@ -54,11 +54,6 @@ The server starts on `http://0.0.0.0:40470` by default (from .env.example).
 
 ### Upgrading an existing installation
 
-Upgrade the claim form and API together. Configure [claim verification](CONFIGURATION.md#claim-verification)
-and review access and retention for the new transfer logs. Clients must send a
-fresh `captcha_token` on every POST, including retries. Poll existing deploy IDs
-as before. No journal migration is required for verification.
-
 Set `FAUCET_AMOUNT=10000` and `FAUCET_MAX_BALANCE=20000` explicitly in the
 deployment configuration. Both use ASI tokens: the former atomic example
 `FAUCET_AMOUNT=1000000000000` now means one trillion ASI, and the old ceiling

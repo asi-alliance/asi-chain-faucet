@@ -63,22 +63,14 @@ pub async fn transfer_handler(
         deploy_id,
         outcome,
     };
-    // No recipient cooldown, journal operation, node query or signature
-    // until the proof for this wallet has been accepted.
-    let verification = match &state.captcha {
-        Some(captcha) => {
-            captcha
-                .verify(request.captcha_token.as_deref(), &wallet, client.client_ip)
-                .await
-        }
-        None => Err(CaptchaError::Unavailable),
-    };
-    let failure = match verification {
+    // Keep verified wallet attribution for denials without reserving the
+    // recipient, touching the journal or submitting a deploy.
+    let failure = match client.captcha {
         Ok(()) => None,
         Err(CaptchaError::Invalid) => Some((
             StatusCode::FORBIDDEN,
             "captcha_invalid",
-            "Complete a fresh verification for this address.",
+            "Complete CAPTCHA verification and try again.",
         )),
         Err(CaptchaError::Unavailable) => Some((
             StatusCode::SERVICE_UNAVAILABLE,

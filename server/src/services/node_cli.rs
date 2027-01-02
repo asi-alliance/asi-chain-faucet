@@ -2160,6 +2160,8 @@ mod claim_tests {
 
     #[tokio::test]
     async fn cross_origin_claim_preserves_queue_refusal_and_limits_repeated_posts() {
+        use crate::api::middleware::captcha::CAPTCHA_HEADER;
+
         // Metadata takes precedence even if the message suggests a per-deployer limit.
         let mut refusal = tonic::Status::resource_exhausted(
             "deploy queue is full for this deployer: limit reached",
@@ -2181,6 +2183,8 @@ mod claim_tests {
         config.observer_http_port = observer_port;
         config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
         config.forwarded_for_hops = std::num::NonZeroU8::new(2).unwrap();
+        let proof = "ab".repeat(32);
+        config.waf_captcha_secret = Some(crate::config::Secret::new(proof.clone()));
         let node = test_service(config);
         let prepared = prepared_transfer(queue.endpoint());
         let signed = serde_json::to_vec(&prepared).unwrap();
@@ -2203,37 +2207,7 @@ mod claim_tests {
         )
         .unwrap();
         std::fs::write(&path, &legacy).unwrap();
-        let binding = {
-            use sha2::{Digest, Sha256};
-            format!("{:x}", Sha256::digest(address.as_bytes()))
-        };
-        let (verify_port, verifier) = serve(Router::new().route(
-            "/siteverify",
-            post(move |Json(input): Json<serde_json::Value>| {
-                let binding = binding.clone();
-                async move {
-                    let token = input["response"].as_str().unwrap();
-                    assert_eq!(input["secret"], "server-fixture");
-                    if token == "first" {
-                        assert!(matches!(
-                            input["remoteip"].as_str(),
-                            Some("198.51.100.1" | "198.51.100.8")
-                        ));
-                    }
-                    Json(serde_json::json!({
-                        "success": true,
-                        "action": "faucet_claim",
-                        "hostname": "wallet.example",
-                        "cdata": binding,
-                    }))
-                }
-            }),
-        ))
-        .await;
         let (port, faucet) = serve(crate::api::create_router(crate::AppState {
-            captcha: Some(Arc::new(
-                crate::api::middleware::captcha::ClaimCaptcha::fixture(verify_port),
-            )),
             config: Arc::new(node.config.clone()),
             node: Arc::new(node),
             claims: Arc::new(claims),
@@ -2249,19 +2223,20 @@ mod claim_tests {
                 .header("origin", "https://wallet.example")
                 .header("x-forwarded-for", forwarded_for)
         };
-        // Even a retry of an existing signed claim must be verified. Neither
-        // failure may charge the recipient cooldown or cause a resubmission.
-        for (ip, request) in [
-            (
-                "198.51.100.6, 192.0.2.1",
-                serde_json::json!({"to_address":address}),
-            ),
-            (
-                "198.51.100.7, 192.0.2.1",
-                serde_json::json!({"to_address":other_address,"captcha_token":"wrong-wallet"}),
-            ),
+        // Verification also gates retry of an existing signed claim. A denial
+        // must not change its record, submit it or consume a recipient slot.
+        for request in [
+            transfer("198.51.100.6, 192.0.2.1").header("x-aws-waf-token", "browser-token"),
+            transfer("198.51.100.7, 192.0.2.1").header(CAPTCHA_HEADER, "cd".repeat(32)),
+            transfer("198.51.100.8, 192.0.2.1")
+                .header(CAPTCHA_HEADER, &proof)
+                .header(CAPTCHA_HEADER, &proof),
         ] {
-            let response = transfer(ip).json(&request).send().await.unwrap();
+            let response = request
+                .json(&serde_json::json!({"to_address":address}))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), 403);
             assert_eq!(
                 response.json::<serde_json::Value>().await.unwrap()["error"],
@@ -2271,7 +2246,8 @@ mod claim_tests {
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
         assert!(queue.submitted.lock().unwrap().is_empty());
         let response = transfer("203.0.113.8, 198.51.100.1, 192.0.2.1")
-            .json(&serde_json::json!({"to_address":address, "captcha_token":"first"}))
+            .header(CAPTCHA_HEADER, &proof)
+            .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
             .unwrap();
@@ -2327,7 +2303,8 @@ mod claim_tests {
         assert_eq!(body["error"], "ip_rate_limited");
 
         let response = transfer("198.51.100.2, 192.0.2.1")
-            .json(&serde_json::json!({"to_address":address, "captcha_token":"second"}))
+            .header(CAPTCHA_HEADER, &proof)
+            .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
             .unwrap();
@@ -2340,14 +2317,6 @@ mod claim_tests {
         assert!((1..=30).contains(&retry_after));
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["error"], "recipient_rate_limited");
-        // The mock provider deliberately accepts duplicates. Local redemption
-        // must still reject a replay from a different client IP.
-        let replay = transfer("198.51.100.8, 192.0.2.1")
-            .json(&serde_json::json!({"to_address":address, "captcha_token":"first"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), 403);
         let mut invalid_recipient = other_address.clone();
         let trailing_char = invalid_recipient.pop().unwrap();
         invalid_recipient.push(if trailing_char == '1' { '2' } else { '1' });
@@ -2393,19 +2362,25 @@ mod claim_tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 200);
-            let config = response.text().await.unwrap();
-            assert!(config.contains("public-fixture"));
-            assert!(!config.contains("server-fixture"));
+            assert!(!response.text().await.unwrap().contains(&proof));
             let response = client
                 .request(reqwest::Method::OPTIONS, &transfer_url)
                 .header("origin", "https://wallet.example")
                 .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "content-type,x-aws-waf-token",
+                )
                 .send()
                 .await
                 .unwrap();
             assert!(response.status().is_success());
+            let allowed = response.headers()["access-control-allow-headers"]
+                .to_str()
+                .unwrap();
+            assert!(allowed.contains("x-aws-waf-token"));
+            assert!(!allowed.contains(CAPTCHA_HEADER));
         }
-        verifier.abort();
         faucet.abort();
         observer.abort();
         std::fs::remove_dir_all(root).unwrap();

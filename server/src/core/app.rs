@@ -4,7 +4,7 @@ use std::{net::SocketAddr, sync::Arc};
 use tracing::info;
 
 use crate::{
-    api::{create_router, middleware::captcha::ClaimCaptcha},
+    api::create_router,
     config::AppConfig,
     services::{
         alerts::AlertService,
@@ -16,7 +16,6 @@ use crate::{
 
 #[derive(Clone)]
 pub struct AppState {
-    pub(crate) captcha: Option<Arc<ClaimCaptcha>>,
     pub config: Arc<AppConfig>,
     pub start_time: Instant,
     pub node: Arc<NodeCliService>,
@@ -49,7 +48,6 @@ impl Application {
         );
 
         let state = AppState {
-            captcha: ClaimCaptcha::from_env()?.map(Arc::new),
             config: Arc::new(config.clone()),
             start_time: Instant::now(),
             node: Arc::new(NodeCliService::new(

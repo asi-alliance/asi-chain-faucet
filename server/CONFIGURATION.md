@@ -792,44 +792,16 @@ For development information, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Claim verification
 
-Every transfer, including resubmission of a pending claim, requires a fresh
-[Cloudflare Turnstile verification](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/).
-Use a dedicated widget for the Faucet website. Set these variables on the API.
+The API requires a trusted CAPTCHA result for each transfer. Keep
+`FAUCET_WAF_CAPTCHA_SECRET` private to the verifier and the API. Its format is
+32 random bytes encoded as 64 lowercase hexadecimal characters. An absent or
+malformed value disables claims. Read operations remain available.
 
-| Variable | Value |
-|---|---|
-| `FAUCET_TURNSTILE_SITE_KEY` | Public site key served by `GET /config` |
-| `FAUCET_TURNSTILE_SECRET_KEY` | Matching server secret, kept out of the web build and logs |
-| `FAUCET_TURNSTILE_HOSTNAME` | Exact website hostname registered for the widget, without scheme, path or port |
-
-If any value is missing or blank, the API logs a warning, publishes a null
-site key and rejects transfers with HTTP 503. Balance and deploy status remain
-available. Use HTTPS for the web app. Allow `https://challenges.cloudflare.com`
-in the site's script and frame policies and allow the server to reach Siteverify
-over HTTPS. The AWS WAF feedback widget has its own settings.
-
-Use the [claim request format](API.md#post-transfer). Siteverify receives the
-token and the client IP determined by the transfer limiter. The widget sends
-a SHA-256 digest of the wallet as custom data. The API checks the action,
-hostname and recipient digest. It allows up to 32 concurrent verifications
-per process and waits up to five seconds per verification. A process also
-keeps up to 16,384 successful token fingerprints for five minutes to reject
-concurrent replays. A full table refuses further proofs until space is available.
-The table is local and resets on restart. The signed claim journal stays separate.
-
-### Transfer logs
-
-The `asi_faucet::claim` tracing target emits an info event at the end of each
-completed transfer request. Keep the info level enabled. Each result includes `request_id`,
-`client_ip`, `wallet`, `deploy_id`, `outcome` and HTTP `status`. Early rejections
-leave unavailable fields empty. An additional `submitting` event records the
-deploy ID in the claim span before contacting a validator, even if the client
-disconnects during submission. A submitted deploy can still fail on chain.
-Only a validated address is recorded. Do not log request bodies, tokens, signed
-deploys or raw forwarding headers. Restrict log access to operators, configure
-rotation and set a short retention period for these linked IP and wallet records.
-Check the [trusted proxy settings](#client-ip-behind-a-reverse-proxy) before
-relying on client attribution.
+The `asi_faucet::claim` tracing target records the request ID, client IP,
+validated wallet, deploy ID when known, outcome and HTTP status. Early
+rejections leave unavailable fields empty. A `submitting` event records
+the signed deploy ID before submission. It does not imply finalization.
+Restrict access to these linked IP and wallet records.
 
 ## Transfer rate limits
 

@@ -10,6 +10,10 @@ COPY . .
 ARG VITE_BASE_URL=/api
 ENV VITE_BASE_URL=${VITE_BASE_URL}
 
+# Public browser SDK inputs only.
+ARG VITE_JSAPI_URL
+ARG VITE_CAPTCHA_TOKEN
+
 RUN npm run build
 
 # ---------- Runtime stage ----------

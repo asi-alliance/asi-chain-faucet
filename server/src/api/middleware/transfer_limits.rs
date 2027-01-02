@@ -1,3 +1,4 @@
+use super::captcha::{verify_captcha, CaptchaError};
 use crate::{api::models::ErrorResponse, config::AppConfig};
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -37,6 +38,7 @@ impl TransferRateLimits {
 pub(crate) struct TransferClient {
     pub(crate) client_ip: IpAddr,
     pub(crate) request_id: String,
+    pub(crate) captcha: Result<(), CaptchaError>,
 }
 
 #[derive(Clone)]
@@ -114,9 +116,11 @@ pub(crate) async fn limit_transfer_ip(
     let admitted = limits.ips.lock().unwrap().admit(ip, Instant::now());
     match admitted {
         Ok(ip_ready_at) => {
+            let captcha = verify_captcha(peer.ip(), request.headers_mut(), &config);
             request.extensions_mut().insert(TransferClient {
                 client_ip: ip,
                 request_id: request_id.clone(),
+                captcha,
             });
             request.extensions_mut().insert(TransferAdmission {
                 limits,
@@ -236,10 +240,6 @@ pub(super) struct Cooldown<K> {
 }
 
 impl<K: Clone + Eq + Hash> Cooldown<K> {
-    pub(super) fn contains(&self, key: &K) -> bool {
-        self.deadlines.contains_key(key)
-    }
-
     pub(super) fn new(interval: Duration, capacity: usize) -> Self {
         Self {
             interval,

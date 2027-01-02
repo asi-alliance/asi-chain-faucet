@@ -1,4 +1,5 @@
 import { BASE_URL } from "@utils/config";
+import { fetchClaim } from "@utils/captchaFetch";
 import { parseAtomic, validateDecimals } from "@utils/amounts";
 
 async function fetchMonetaryConfig() {
@@ -7,7 +8,6 @@ async function fetchMonetaryConfig() {
     const config = await response.json();
     return {
         decimals: validateDecimals(config.native_token_decimals),
-        siteKey: typeof config.turnstile_site_key === "string" ? config.turnstile_site_key.trim() : "",
         amount: parseAtomic(config.faucet_amount),
         ceiling: parseAtomic(config.eligibility_ceiling),
     };
@@ -72,17 +72,17 @@ export class SubmissionUnknownError extends Error {
     }
 }
 
-export const faucetTokens = async (walletAddress: string, captchaToken: string): Promise<string> => {
-    const response = await fetch(`${BASE_URL}/transfer`, {
+export const faucetTokens = async (walletAddress: string, pendingClaim: AbortSignal): Promise<string> => {
+    const response = await fetchClaim(`${BASE_URL}/transfer`, {
         method: "POST",
         mode: "cors",
-        credentials: "omit",
+        credentials: "same-origin",
         headers: {
             "Content-Type": "application/json",
             Accept: "application/json",
         },
-        body: JSON.stringify({ to_address: walletAddress, captcha_token: captchaToken }),
-    });
+        body: JSON.stringify({ to_address: walletAddress }),
+    }, pendingClaim);
 
     const data = await response.json();
 

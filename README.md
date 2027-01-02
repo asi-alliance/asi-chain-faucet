@@ -46,7 +46,7 @@ The ASI Chain Faucet consists of two main components working together to provide
 
 ## Key Features
 
-- **Claim verification** - The API verifies a fresh Turnstile token for the selected address before processing each claim or retry.
+- **Claim verification** - The Faucet requires AWS WAF CAPTCHA for transfers and retries. Balance and deploy status checks remain available without CAPTCHA.
 - **Token Distribution** - Send a configured amount of test ASI tokens to valid testnet addresses
 - **Balance Validation** - Requires the recipient's pre-claim balance to be strictly below the eligibility ceiling
 - **Transaction Tracking** - Monitor the status of token transfers using deploy IDs
@@ -74,11 +74,6 @@ The ASI Chain Faucet consists of two main components working together to provide
 - npm 9.x or higher
 
 ### Running the Backend
-
-Configure [Turnstile for claims](server/CONFIGURATION.md#claim-verification)
-before accepting transfers. Without the three server settings, the API keeps
-reads available and rejects transfers. The web app gets the public key from
-`GET /config`. The AWS WAF feedback form is independent.
 
 The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
 with CLI features disabled. [Cargo.toml](server/Cargo.toml) pins the release commit

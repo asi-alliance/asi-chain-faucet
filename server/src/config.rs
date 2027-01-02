@@ -56,6 +56,7 @@ pub struct AppConfig {
 
     pub server_host: String,
     pub server_port: u16,
+    pub(crate) waf_captcha_secret: Option<Secret>,
     pub(crate) trusted_proxy_ips: Vec<IpAddr>,
     pub(crate) forwarded_for_hops: NonZeroU8,
 
@@ -125,6 +126,7 @@ impl AppConfig {
 
             server_host: env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
             server_port: Self::parse_env_or("SERVER_PORT", 8000),
+            waf_captcha_secret: Self::parse_env_secret("FAUCET_WAF_CAPTCHA_SECRET"),
             trusted_proxy_ips: parse_trusted_proxy_ips(env::var("FAUCET_TRUSTED_PROXY_IPS"))?,
             forwarded_for_hops: parse_forwarded_for_hops(env::var("FAUCET_X_FORWARDED_FOR_HOPS"))?,
 
@@ -145,14 +147,14 @@ impl AppConfig {
         })
     }
 
-    pub(crate) fn parse_env_non_empty(name: &str) -> Option<String> {
+    fn parse_env_non_empty(name: &str) -> Option<String> {
         env::var(name)
             .ok()
             .map(|val| val.trim().to_string())
             .filter(|val| !val.is_empty())
     }
 
-    pub(crate) fn parse_env_secret(name: &str) -> Option<Secret> {
+    fn parse_env_secret(name: &str) -> Option<Secret> {
         Self::parse_env_non_empty(name).map(Secret::new)
     }
 

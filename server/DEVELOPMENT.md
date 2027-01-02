@@ -170,7 +170,7 @@ cargo watch -x run
 # Balance check (adjust port if needed)
 curl http://localhost:40470/balance/11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R
 
-# Request tokens
+# Check that a direct request without CAPTCHA cannot submit a transfer.
 curl -X POST http://localhost:40470/transfer \
   -H "Content-Type: application/json" \
   -d '{"to_address":"11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R"}'
@@ -583,7 +583,7 @@ wireshark
 
 **Test API endpoints:**
 ```bash
-# Using curl with verbose output (adjust port if needed)
+# Expect captcha_invalid or captcha_unavailable for a direct, unverified claim.
 curl -v -X POST http://localhost:40470/transfer \
   -H "Content-Type: application/json" \
   -d '{"to_address":"11114GuXVLzHJqUqDUJGLJJsn8c1ASIhztKZtG1KN1jV48XPBUdVzKBD3R"}'

@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
-    Method, StatusCode,
+    HeaderName, Method, StatusCode,
 };
 use axum::{
     middleware::from_fn_with_state,
@@ -36,7 +36,6 @@ async fn monetary_config(
     axum::Json(serde_json::json!({
         "eligibility_policy": "strict_pre_claim_threshold",
         "native_token_decimals": state.config.native_token_decimals,
-        "turnstile_site_key": state.captcha.as_ref().map(|captcha| captcha.site_key()),
         "faucet_amount": state.config.faucet_amount.to_string(),
         "eligibility_ceiling": state.config.faucet_max_balance.to_string(),
     }))
@@ -46,7 +45,11 @@ pub fn create_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([CONTENT_TYPE, AUTHORIZATION])
+        .allow_headers([
+            CONTENT_TYPE,
+            AUTHORIZATION,
+            HeaderName::from_static("x-aws-waf-token"),
+        ])
         .expose_headers([RETRY_AFTER])
         .max_age(Duration::from_secs(60 * 60));
 
@@ -112,6 +115,7 @@ mod tests {
         config.observer_grpc_host = None;
         config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
         config.forwarded_for_hops = std::num::NonZeroU8::new(1).unwrap();
+        config.waf_captcha_secret = None;
         let node = NodeCliService::new(
             config.clone(),
             AlertService::new(&config),
@@ -122,7 +126,6 @@ mod tests {
             std::env::temp_dir().join(format!("faucet-balance-limits-{}", uuid::Uuid::new_v4()));
         let claims = ClaimStore::open(&dir, "balance-test").await.unwrap();
         let router = create_router(AppState {
-            captcha: None,
             config: Arc::new(config),
             node: Arc::new(node),
             claims: Arc::new(claims),
@@ -157,11 +160,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = request(Method::GET, "/config", ip).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(config.get("turnstile_site_key").unwrap().is_null());
 
         let key = node_cli::utils::CryptoUtils::serialize_public_key(
             &node_cli::SigningKey::from_hex(&"01".repeat(32))
@@ -170,7 +168,7 @@ mod tests {
             false,
         );
         let wallet = node_cli::utils::CryptoUtils::generate_vault_address(&key).unwrap();
-        let payload = serde_json::json!({"to_address": wallet, "captcha_token": "unverified"});
+        let payload = serde_json::json!({"to_address": wallet});
         let response = router
             .clone()
             .oneshot(

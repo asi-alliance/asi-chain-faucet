@@ -6,10 +6,9 @@ use serde::{Deserialize, Serialize};
 pub type ApiError = Response;
 pub type ApiResult<T> = Result<Json<T>, ApiError>;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct TransferRequest {
     pub to_address: String,
-    pub captcha_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
