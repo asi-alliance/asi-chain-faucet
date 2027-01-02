@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
-    Method, StatusCode,
+    HeaderName, Method, StatusCode,
 };
 use axum::{
     middleware::from_fn_with_state,
@@ -45,7 +45,11 @@ pub fn create_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([CONTENT_TYPE, AUTHORIZATION])
+        .allow_headers([
+            CONTENT_TYPE,
+            AUTHORIZATION,
+            HeaderName::from_static("x-aws-waf-token"),
+        ])
         .expose_headers([RETRY_AFTER])
         .max_age(Duration::from_secs(60 * 60));
 
@@ -105,12 +109,13 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn balance_cooldown_covers_get_and_head_without_charging_options() {
+    async fn balance_limits_and_read_only_access_without_captcha_configuration() {
         let mut config = AppConfig::from_env().unwrap();
         config.observer_host = "127.0.0.1".into();
         config.observer_grpc_host = None;
         config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
         config.forwarded_for_hops = std::num::NonZeroU8::new(1).unwrap();
+        config.waf_captcha_secret = None;
         let node = NodeCliService::new(
             config.clone(),
             AlertService::new(&config),
@@ -155,6 +160,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = request(Method::GET, "/config", ip).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let key = node_cli::utils::CryptoUtils::serialize_public_key(
+            &node_cli::SigningKey::from_hex(&"01".repeat(32))
+                .unwrap()
+                .public_key(),
+            false,
+        );
+        let wallet = node_cli::utils::CryptoUtils::generate_vault_address(&key).unwrap();
+        let payload = serde_json::json!({"to_address": wallet});
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/transfer")
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo::<SocketAddr>("127.0.0.1:8080".parse().unwrap()))
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let log = response
+            .extensions()
+            .get::<crate::api::middleware::transfer_limits::TransferAudit>()
+            .unwrap();
+        assert_eq!(log.outcome, "captcha_unavailable");
+        assert_eq!(log.wallet, wallet);
+        assert!(log.deploy_id.is_none());
         drop(router);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }

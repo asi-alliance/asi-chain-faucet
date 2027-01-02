@@ -2160,6 +2160,8 @@ mod claim_tests {
 
     #[tokio::test]
     async fn cross_origin_claim_preserves_queue_refusal_and_limits_repeated_posts() {
+        use crate::api::middleware::captcha::CAPTCHA_HEADER;
+
         // Metadata takes precedence even if the message suggests a per-deployer limit.
         let mut refusal = tonic::Status::resource_exhausted(
             "deploy queue is full for this deployer: limit reached",
@@ -2181,6 +2183,8 @@ mod claim_tests {
         config.observer_http_port = observer_port;
         config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
         config.forwarded_for_hops = std::num::NonZeroU8::new(2).unwrap();
+        let proof = "ab".repeat(32);
+        config.waf_captcha_secret = Some(crate::config::Secret::new(proof.clone()));
         let node = test_service(config);
         let prepared = prepared_transfer(queue.endpoint());
         let signed = serde_json::to_vec(&prepared).unwrap();
@@ -2219,7 +2223,30 @@ mod claim_tests {
                 .header("origin", "https://wallet.example")
                 .header("x-forwarded-for", forwarded_for)
         };
-        let response = transfer("198.51.100.1, 192.0.2.1")
+        // Verification also gates retry of an existing signed claim. A denial
+        // must not change its record, submit it or consume a recipient slot.
+        for request in [
+            transfer("198.51.100.6, 192.0.2.1").header("x-aws-waf-token", "browser-token"),
+            transfer("198.51.100.7, 192.0.2.1").header(CAPTCHA_HEADER, "cd".repeat(32)),
+            transfer("198.51.100.8, 192.0.2.1")
+                .header(CAPTCHA_HEADER, &proof)
+                .header(CAPTCHA_HEADER, &proof),
+        ] {
+            let response = request
+                .json(&serde_json::json!({"to_address":address}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["error"],
+                "captcha_invalid"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        assert!(queue.submitted.lock().unwrap().is_empty());
+        let response = transfer("203.0.113.8, 198.51.100.1, 192.0.2.1")
+            .header(CAPTCHA_HEADER, &proof)
             .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
@@ -2276,6 +2303,7 @@ mod claim_tests {
         assert_eq!(body["error"], "ip_rate_limited");
 
         let response = transfer("198.51.100.2, 192.0.2.1")
+            .header(CAPTCHA_HEADER, &proof)
             .json(&serde_json::json!({"to_address":address}))
             .send()
             .await
@@ -2334,14 +2362,24 @@ mod claim_tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 200);
+            assert!(!response.text().await.unwrap().contains(&proof));
             let response = client
                 .request(reqwest::Method::OPTIONS, &transfer_url)
                 .header("origin", "https://wallet.example")
                 .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "content-type,x-aws-waf-token",
+                )
                 .send()
                 .await
                 .unwrap();
             assert!(response.status().is_success());
+            let allowed = response.headers()["access-control-allow-headers"]
+                .to_str()
+                .unwrap();
+            assert!(allowed.contains("x-aws-waf-token"));
+            assert!(!allowed.contains(CAPTCHA_HEADER));
         }
         faucet.abort();
         observer.abort();
@@ -3523,8 +3561,8 @@ mod claim_tests {
         let amount = num_bigint::BigUint::from(10_u8);
         assert!(matches!(
             claims.claim(&node, "recipient", &amount, &amount).await,
-            Err(crate::services::claims::ClaimError::Unavailable(error))
-                if error.to_string().contains("original network identity")
+            Err(crate::services::claims::ClaimError::Unavailable { error, deploy_id: Some(saved_id) })
+                if saved_id == id && error.to_string().contains("original network identity")
         ));
         assert_eq!(std::fs::read(path).unwrap(), journal);
         observer.abort();

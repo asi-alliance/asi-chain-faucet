@@ -9,9 +9,10 @@ import {
     SubmissionUnknownError,
 } from "@api/index";
 import { formatDisplayAtomic, isEligible } from "@utils/amounts";
+import { CaptchaCancelledError, createPendingClaim } from "@utils/captchaFetch";
 import ValidationMessagesList from "@components/ValidationMessagesList";
 import { FaucetCoins } from "@utils/constants";
-import { type ReactElement, useEffect, useState } from "react";
+import { type ReactElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "./style.css";
 
 export interface IFaucetProps {
@@ -43,6 +44,12 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
     const [balanceAttempt, setBalanceAttempt] = useState(0);
     const [elapsedRetryAt, setElapsedRetryAt] = useState(0);
     const [claimResult, setClaimResult] = useState<ClaimResult | null>(null);
+    const pendingClaim = useRef<ReturnType<typeof createPendingClaim> | null>(null);
+
+    useLayoutEffect(() => () => pendingClaim.current?.cancel(), [address]);
+    useLayoutEffect(() => {
+        pendingClaim.current?.onFinalized(finalizedTransactionHash);
+    }, [finalizedTransactionHash]);
 
     useEffect(() => {
         if (!address) return;
@@ -115,16 +122,22 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
         (preview?.kind === "ready" && preview.eligible));
 
     const faucet = async (): Promise<void> => {
-        if (!canClaim || claimResult?.kind === "submitting") return;
+        if (!canClaim || pendingClaim.current) return;
+        const attempt = createPendingClaim(canRetryClaim ? claimDeployId : undefined);
+        pendingClaim.current = attempt;
         setClaimResult({ address, kind: "submitting" });
 
         try {
-            const deployId = await faucetTokens(address);
+            const deployId = await faucetTokens(address, attempt.signal);
             if (!deployId) throw new Error("Unable to acquire a deploy ID. Please try again.");
 
             startTransactionPolling(deployId);
             setClaimResult({ address, kind: "submitted", deployId });
         } catch (error) {
+            if (error instanceof CaptchaCancelledError) {
+                setClaimResult(claimResult);
+                return;
+            }
             const unknownDeployId = error instanceof SubmissionUnknownError ? error.deployId : undefined;
             const deployId = unknownDeployId ?? (canRetryClaim ? claimDeployId : undefined);
             if (unknownDeployId) startTransactionPolling(unknownDeployId);
@@ -135,6 +148,8 @@ const Faucet = ({ address }: IFaucetProps): ReactElement => {
                 message: error instanceof Error ? error.message : "Request failed.",
                 deployId,
             });
+        } finally {
+            pendingClaim.current = null;
         }
     };
 

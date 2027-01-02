@@ -6,6 +6,8 @@ services:
         # Keep /api so the Compose build cannot inherit a developer's web/.env
         # value and bypass the same-origin /api proxy.
         VITE_BASE_URL: /api
+        VITE_JSAPI_URL:
+        VITE_CAPTCHA_TOKEN:
     container_name: ${FAUCET_WEB_CONTAINER_NAME:-asi-chain-faucet}
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -71,6 +71,11 @@ client IP every 15 seconds and one per recipient every 30 seconds. Each limit
 applies across changes to the other key. See the [proxy configuration](CONFIGURATION.md#client-ip-behind-a-reverse-proxy)
 for how the server determines the client IP.
 
+Complete CAPTCHA in the Faucet form before each attempt, including a retry.
+The API requires trusted confirmation of verification before processing a
+claim. Verification failures leave the recipient cooldown and journal unchanged.
+The JSON request still contains only the address.
+
 **Request:**
 
 ```http
@@ -174,10 +179,12 @@ A rate-limited request returns HTTP 429 with `Retry-After` and omits
 |---|---|---|
 | 400 | `claim_ineligible` | Balance is at or above the pre-claim eligibility ceiling |
 | 400 | `invalid_forwarded_for` | A trusted proxy supplied an invalid forwarded IP header |
+| 403 | `captcha_invalid` | The API could not confirm CAPTCHA verification |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 429 | `ip_rate_limited` | Client IP request cadence or IP limit capacity |
 | 429 | `recipient_rate_limited` | Recipient request cadence or recipient limit capacity |
 | 503 | `claim_unavailable` | Claim capacity, balance, reconciliation, preparation or journal storage is unavailable |
+| 503 | `captcha_unavailable` | The API lacks [claim verification settings](CONFIGURATION.md#claim-verification) |
 | 503 | `deploy_pool_busy`, `deploy_admission_busy`, `invalid_deploy_window` | Temporary admission refusal |
 | 503 | `deploy_queue_full` (queue full), `node_unavailable`, `deploy_queue_stopped` | Queue capacity or availability refusal |
 | 503 | `deploy_queue_full` (deployer share full) | Queue holds too many of the faucet's deploys |
@@ -235,7 +242,7 @@ when a pending claim is overdue.
 
 **Processing Flow:**
 
-1. Check the client IP limit, parse the request, validate the address and check the recipient limit.
+1. Check the client IP limit, parse the request, validate the address, require CAPTCHA verification and check the recipient limit.
    Reserve a claim-processing slot and acquire the network/recipient journal lock.
 2. Resolve a saved claim according to [claim reconciliation](#claim-reconciliation).
 3. Before signing a new claim, require the recipient balance to be below the ceiling. If the saved claim finalized, use a finalized balance at or beyond its inclusion.
@@ -253,6 +260,7 @@ polling.
 **Status Codes:**
 - `200 OK` - A validator confirmed submission. The deploy can still fail before or during execution.
 - `400 Bad Request` - Invalid address (`Validation Error`) or balance at or above the eligibility ceiling (`claim_ineligible`)
+- `403 Forbidden` - The API could not confirm CAPTCHA verification (`captcha_invalid`).
 - `409 Conflict` - Another request holds this recipient's claim lock (`claim_busy`)
 - `429 Too Many Requests` - The request hit the client IP or recipient limit. Retry after the indicated wait.
 - `502 Bad Gateway` - Permanent submission refusal or unknown submission outcome
@@ -432,6 +440,7 @@ The API accepts requests from any origin with the following configuration:
 **Allowed Headers:**
 - Content-Type
 - Authorization
+- X-Aws-Waf-Token
 
 **Max Age:** 3600 seconds
 
@@ -463,12 +472,10 @@ Use your recipient's vault address in the balance and transfer requests.
 curl http://localhost:40470/balance/1111222222222222222222222222222222222222
 ```
 
-**2. Request tokens:**
-```bash
-curl -X POST http://localhost:40470/transfer \
-  -H "Content-Type: application/json" \
-  -d '{"to_address":"1111222222222222222222222222222222222222"}'
-```
+**2. Request tokens**
+
+Submit the address in the Faucet form, complete CAPTCHA and save the
+`deploy_id` returned by [the transfer endpoint](#post-transfer).
 
 **3. Check deploy status:**
 ```bash
@@ -482,6 +489,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | HTTP Status | Error Type | Description |
 |-------------|------------|-------------|
 | 400 | `Validation Error` / `claim_ineligible` | Invalid input or balance at or above the eligibility ceiling. Malformed JSON can also return 400. |
+| 403 | `captcha_invalid` | Missing or invalid CAPTCHA confirmation |
 | 408 | Request Timeout | Deploy status query exceeded its 7 second route timeout |
 | 409 | `claim_busy` | Another request holds the recipient's claim lock |
 | 413 | Payload Too Large | Request body exceeds the 1 MiB limit |
@@ -490,6 +498,7 @@ curl "http://localhost:40470/deploy/<deploy_id-returned-by-transfer>"
 | 429 | `ip_rate_limited`, `recipient_rate_limited`, or `balance_ip_rate_limited` | The request hit the transfer or public balance limit |
 | 500 | `Internal Server Error` | Deploy status query failed |
 | 502 | See [POST /transfer](#post-transfer) | Permanent submission refusal or unknown submission outcome |
+| 503 | `captcha_unavailable` | Claim verification is unavailable |
 | 503 | See [POST /transfer](#post-transfer) and [GET /balance](#get-balanceaddress) | Claim, submission, or public balance temporarily unavailable |
 
 ---

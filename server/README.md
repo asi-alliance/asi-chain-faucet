@@ -39,6 +39,10 @@ For complete project documentation, see the [main README](../README.md) in the r
 
 2. **Configure environment:**
 
+   For new installs and upgrades, follow [claim verification](CONFIGURATION.md#claim-verification)
+   to configure the WAF rule, API secret, trusted proxy and website. Without
+   these settings the API can serve reads while claims remain disabled.
+
    ```bash
    cp .env.example .env
    # Edit .env with your configuration
@@ -192,6 +196,7 @@ ALERTS_ENABLED=false           # default: false
 MATTERMOST_WEBHOOK_URL=        # required when ALERTS_ENABLED=true
 ALERT_ENVIRONMENT=unknown      # environment label shown in alerts
 FAUCET_CLAIM_OVERDUE_SEC=1800  # pending-claim alert threshold; never releases
+FAUCET_WAF_CAPTCHA_SECRET=     # private WAF marker, required for claims
 FAUCET_TRUSTED_PROXY_IPS=      # exact socket peer IPs allowed to supply X-Forwarded-For
 FAUCET_X_FORWARDED_FOR_HOPS=1  # client IP position from the right of X-Forwarded-For
 ```

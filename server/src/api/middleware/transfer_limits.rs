@@ -1,3 +1,4 @@
+use super::captcha::{verify_captcha, CaptchaError};
 use crate::{api::models::ErrorResponse, config::AppConfig};
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -34,6 +35,13 @@ impl TransferRateLimits {
 }
 
 #[derive(Clone)]
+pub(crate) struct TransferClient {
+    pub(crate) client_ip: IpAddr,
+    pub(crate) request_id: String,
+    pub(crate) captcha: Result<(), CaptchaError>,
+}
+
+#[derive(Clone)]
 pub(crate) struct TransferAdmission {
     limits: Arc<TransferRateLimits>,
     ip_ready_at: Instant,
@@ -56,31 +64,81 @@ impl TransferAdmission {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TransferAudit {
+    pub(crate) wallet: String,
+    pub(crate) deploy_id: Option<String>,
+    pub(crate) outcome: &'static str,
+}
+
+impl TransferAudit {
+    pub(crate) fn attach(self, mut response: Response) -> Response {
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+fn audit(request_id: &str, ip: Option<IpAddr>, response: &Response, fallback: &'static str) {
+    let fields = response.extensions().get::<TransferAudit>();
+    tracing::info!(
+        target: "asi_faucet::claim",
+        request_id,
+        client_ip = %ip.map(|ip| ip.to_string()).unwrap_or_default(),
+        wallet = fields.map(|f| f.wallet.as_str()).unwrap_or_default(),
+        deploy_id = fields.and_then(|f| f.deploy_id.as_deref()).unwrap_or_default(),
+        outcome = fields.map(|f| f.outcome).unwrap_or(fallback),
+        status = response.status().as_u16(),
+        "Faucet transfer"
+    );
+}
+
 pub(crate) async fn limit_transfer_ip(
     State((config, limits)): State<(Arc<AppConfig>, Arc<TransferRateLimits>)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    // The outer RequestIdLayer replaces any client-provided request ID.
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let ip = match request_client_ip(peer, request.headers(), &config) {
         Ok(ip) => ip,
-        Err(response) => return response,
+        Err(response) => {
+            audit(&request_id, None, &response, "invalid_forwarded_for");
+            return response;
+        }
     };
 
     let admitted = limits.ips.lock().unwrap().admit(ip, Instant::now());
     match admitted {
         Ok(ip_ready_at) => {
+            let captcha = verify_captcha(peer.ip(), request.headers_mut(), &config);
+            request.extensions_mut().insert(TransferClient {
+                client_ip: ip,
+                request_id: request_id.clone(),
+                captcha,
+            });
             request.extensions_mut().insert(TransferAdmission {
                 limits,
                 ip_ready_at,
             });
-            next.run(request).await
+            let response = next.run(request).await;
+            audit(&request_id, Some(ip), &response, "invalid_request");
+            response
         }
-        Err(retry_at) => rate_limited(
-            "ip_rate_limited",
-            "Too many faucet requests from this IP address.",
-            retry_at,
-        ),
+        Err(retry_at) => {
+            let response = rate_limited(
+                "ip_rate_limited",
+                "Too many faucet requests from this IP address.",
+                retry_at,
+            );
+            audit(&request_id, Some(ip), &response, "ip_rate_limited");
+            response
+        }
     }
 }
 
@@ -295,5 +353,53 @@ mod tests {
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         extend_retry_after(&mut response, retry_at);
         assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+    }
+
+    #[test]
+    fn transfer_log_contains_only_selected_fields() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Buffer::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let response = TransferAudit {
+            outcome: "submitted",
+            wallet: "validated-wallet".into(),
+            deploy_id: Some("saved-deploy".into()),
+        }
+        .attach("private-response-body".into_response());
+        tracing::subscriber::with_default(subscriber, || {
+            audit(
+                "server-request-id",
+                Some("203.0.113.9".parse().unwrap()),
+                &response,
+                "invalid_request",
+            );
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        for expected in [
+            "server-request-id",
+            "203.0.113.9",
+            "validated-wallet",
+            "saved-deploy",
+            "submitted",
+            "status=200",
+        ] {
+            assert!(log.contains(expected));
+        }
+        assert!(!log.contains("private-response-body"));
     }
 }

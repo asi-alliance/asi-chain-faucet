@@ -1,7 +1,12 @@
 use crate::{
     api::{
-        middleware::transfer_limits::{extend_retry_after, TransferAdmission},
-        models::{ApiResult, ErrorResponse, TransferRequest, TransferResponse},
+        middleware::{
+            captcha::CaptchaError,
+            transfer_limits::{
+                extend_retry_after, TransferAdmission, TransferAudit, TransferClient,
+            },
+        },
+        models::{ErrorResponse, TransferRequest, TransferResponse},
     },
     services::{
         claims::ClaimError,
@@ -17,72 +22,131 @@ use axum::{
 };
 use f1r3fly_rholang::rust::interpreter::util::vault_address::VaultAddress;
 use std::time::Duration;
+use tracing::Instrument;
 
 // Four Base58 prefix characters plus at most 50 for the 36-byte hash
 // and checksum. Bound the decode work and the stored recipient keys.
 const MAX_VAULT_ADDRESS_LEN: usize = 54;
 
+// Keep the audit outcome aligned with the API's error classification without
+// logging free-form error details or parsing the response body.
+#[derive(Clone)]
+struct ClaimFailure(&'static str, Option<String>);
+
 #[axum::debug_handler]
 pub async fn transfer_handler(
     State(state): State<AppState>,
     Extension(admission): Extension<TransferAdmission>,
+    Extension(client): Extension<TransferClient>,
     RequestJson(request): RequestJson<TransferRequest>,
-) -> ApiResult<TransferResponse> {
+) -> Response {
     if request.to_address.len() > MAX_VAULT_ADDRESS_LEN {
-        return Err((
+        return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::validation_error(
                 "Vault address is too long.",
             )),
         )
-            .into_response());
+            .into_response();
     }
-    VaultAddress::parse(&request.to_address).map_err(|error| {
-        (
+    if let Err(error) = VaultAddress::parse(&request.to_address) {
+        return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::validation_error(&error)),
         )
-            .into_response()
-    })?;
-    let retry_at = admission.check_recipient(&request.to_address)?;
-    let deploy_id = state
+            .into_response();
+    }
+
+    let wallet = request.to_address;
+    let record = |outcome, deploy_id| TransferAudit {
+        wallet: wallet.clone(),
+        deploy_id,
+        outcome,
+    };
+    // Keep verified wallet attribution for denials without reserving the
+    // recipient, touching the journal or submitting a deploy.
+    let failure = match client.captcha {
+        Ok(()) => None,
+        Err(CaptchaError::Invalid) => Some((
+            StatusCode::FORBIDDEN,
+            "captcha_invalid",
+            "Complete CAPTCHA verification and try again.",
+        )),
+        Err(CaptchaError::Unavailable) => Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "captcha_unavailable",
+            "Verification is unavailable. Try again later.",
+        )),
+    };
+    if let Some((status, code, details)) = failure {
+        let response = (
+            status,
+            Json(ErrorResponse::new(code.into(), Some(details.into()))),
+        )
+            .into_response();
+        return record(code, None).attach(response);
+    }
+    let retry_at = match admission.check_recipient(&wallet) {
+        Ok(deadline) => deadline,
+        Err(response) => return record("recipient_rate_limited", None).attach(response),
+    };
+    let claim = state
         .claims
         .claim(
             state.node.as_ref(),
-            &request.to_address,
+            &wallet,
             &state.config.faucet_amount,
             &state.config.faucet_max_balance,
         )
-        .await
-        .map_err(|error| {
+        .instrument(tracing::info_span!(
+            target: "asi_faucet::claim",
+            "claim",
+            request_id = %client.request_id,
+            client_ip = %client.client_ip,
+            wallet = %wallet,
+        ))
+        .await;
+    match claim {
+        Ok(id) => record("submitted", Some(id.clone())).attach(
+            Json(TransferResponse {
+                deploy_id: Some(id),
+            })
+            .into_response(),
+        ),
+        Err(error) => {
             let mut response = error.into_response();
             extend_retry_after(&mut response, retry_at);
-            response
-        })?;
-    Ok(Json(TransferResponse {
-        deploy_id: Some(deploy_id),
-    }))
+            let ClaimFailure(code, id) = response
+                .extensions_mut()
+                .remove::<ClaimFailure>()
+                .unwrap_or(ClaimFailure("claim_error", None));
+            record(code, id).attach(response)
+        }
+    }
 }
 
 impl IntoResponse for ClaimError {
     fn into_response(self) -> Response {
-        let (status, code, details) = match self {
+        let (status, code, details, audit_deploy_id) = match self {
             ClaimError::Busy => (
                 StatusCode::CONFLICT,
                 "claim_busy",
                 "A claim for this address is being processed. Retry shortly.",
+                None,
             ),
             ClaimError::Ineligible => (
                 StatusCode::BAD_REQUEST,
                 "claim_ineligible",
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
+                None,
             ),
-            ClaimError::Unavailable(error) => {
+            ClaimError::Unavailable { error, deploy_id } => {
                 tracing::error!(%error, "Claim could not be reconciled or persisted");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "claim_unavailable",
                     "Claim unavailable. Any existing reservation is retained; retry later.",
+                    deploy_id,
                 )
             }
             ClaimError::WaitingForFreshDeploy {
@@ -130,6 +194,7 @@ impl IntoResponse for ClaimError {
         };
         (
             status,
+            Extension(ClaimFailure(code, audit_deploy_id)),
             Json(ErrorResponse::new(code.into(), Some(details.into()))),
         )
             .into_response()
@@ -202,7 +267,8 @@ impl SubmissionError {
         let mut body =
             ErrorResponse::new(self.code.into(), Some(self.details)).with_deploy_id(self.deploy_id);
         body.cause = self.cause;
-        let mut response = (self.status, Json(body)).into_response();
+        let audit = ClaimFailure(self.code, body.deploy_id.clone());
+        let mut response = (self.status, Extension(audit), Json(body)).into_response();
         if let Some(retry_after) = self.retry_after {
             if let Ok(seconds) = HeaderValue::from_str(&retry_after.as_secs().to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, seconds);
@@ -220,12 +286,16 @@ mod tests {
     /// Render a claim failure the way the handler does: status, headers, body.
     async fn render(error: ClaimError) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
         let response = error.into_response();
+        let audit = response.extensions().get::<ClaimFailure>().unwrap().clone();
         let status = response.status();
         let headers = response.headers().clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, headers, serde_json::from_slice(&body).unwrap())
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], audit.0);
+        assert_eq!(body["deploy_id"].as_str(), audit.1.as_deref());
+        (status, headers, body)
     }
 
     #[tokio::test]
@@ -244,9 +314,7 @@ mod tests {
                 "Address balance must be strictly below the pre-claim eligibility threshold.",
             ),
             (
-                ClaimError::Unavailable(anyhow::anyhow!(
-                    "journal fsync failed for /srv/faucet/claims"
-                )),
+                anyhow::anyhow!("journal fsync failed for /srv/faucet/claims").into(),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "claim_unavailable",
                 "Claim unavailable. Any existing reservation is retained; retry later.",
@@ -264,6 +332,25 @@ mod tests {
             assert!(body.get("deploy_id").is_none());
             assert!(headers.get(header::RETRY_AFTER).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_id_is_for_audit_only() {
+        let response = ClaimError::Unavailable {
+            error: anyhow::anyhow!("observer offline"),
+            deploy_id: Some("saved-deploy".into()),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let audit = response.extensions().get::<ClaimFailure>().unwrap();
+        assert_eq!(audit.0, "claim_unavailable");
+        assert_eq!(audit.1.as_deref(), Some("saved-deploy"));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "claim_unavailable");
+        assert!(body.get("deploy_id").is_none());
     }
 
     #[tokio::test]

@@ -36,7 +36,11 @@ pub(crate) enum ClaimStatus {
 pub enum ClaimError {
     Busy,
     Ineligible,
-    Unavailable(anyhow::Error),
+    Unavailable {
+        error: anyhow::Error,
+        // Internal audit context only. Never trust an unchecked journal ID.
+        deploy_id: Option<String>,
+    },
     WaitingForFreshDeploy {
         deploy_id: String,
         cause: QueueCause,
@@ -54,7 +58,19 @@ pub enum ClaimError {
 }
 impl From<anyhow::Error> for ClaimError {
     fn from(error: anyhow::Error) -> Self {
-        Self::Unavailable(error)
+        Self::Unavailable {
+            error,
+            deploy_id: None,
+        }
+    }
+}
+
+impl ClaimError {
+    fn unavailable_for(deploy_id: &str, error: anyhow::Error) -> Self {
+        Self::Unavailable {
+            error,
+            deploy_id: Some(deploy_id.to_owned()),
+        }
     }
 }
 
@@ -448,7 +464,8 @@ impl ClaimStore {
             }
             match node
                 .status(&reservation.deploy_id, &reservation.signed)
-                .await?
+                .await
+                .map_err(|error| ClaimError::unavailable_for(&reservation.deploy_id, error))?
             {
                 ClaimStatus::Pending => {
                     // The Unix epoch is the oldest time the journal can
@@ -502,7 +519,10 @@ impl ClaimStore {
                 ClaimStatus::Finalized(block) => {
                     // Read finalized state at or beyond the canonical inclusion. An observer
                     // lagging finalization must never reopen the old eligibility window.
-                    finalized_balance = Some(node.balance(address, Some(&block)).await?);
+                    finalized_balance =
+                        Some(node.balance(address, Some(&block)).await.map_err(|error| {
+                            ClaimError::unavailable_for(&reservation.deploy_id, error)
+                        })?);
                 }
                 ClaimStatus::Failed | ClaimStatus::Expired => {
                     self.metrics.record_deploy_failure();
@@ -547,15 +567,29 @@ impl ClaimStore {
                 .context("Unable to set claim retry deadline")?,
         );
         // Persist the cooldown and clear any refusal proof before sending.
-        let reservation = guard.save(reservation).await?;
         let deploy_id = reservation.deploy_id.clone();
+        let reservation = guard
+            .save(reservation)
+            .await
+            .map_err(|error| ClaimError::unavailable_for(&deploy_id, error))?;
+        // The request can disconnect while the validator processes the signed
+        // deploy. Record its ID in the request span before that boundary.
+        tracing::info!(
+            target: "asi_faucet::claim",
+            deploy_id = %deploy_id,
+            outcome = "submitting",
+            "Submitting saved Faucet deploy"
+        );
         let Err(error) = node.submit(&reservation.signed).await else {
             return Ok(deploy_id);
         };
 
         if !prior_acceptance_possible {
             if let Some(entry) = JournalEntry::after_refusal(reservation, &error) {
-                guard.save(entry).await?;
+                guard
+                    .save(entry)
+                    .await
+                    .map_err(|error| ClaimError::unavailable_for(&deploy_id, error))?;
             }
         }
         Err(ClaimError::Submission {
@@ -796,10 +830,10 @@ mod tests {
         assert_eq!(saved.signed, vec![1]);
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
         node.unavailable.store(true, Ordering::SeqCst);
-        assert!(reopened
-            .claim(&node, "recipient", &wide, &wide)
-            .await
-            .is_err());
+        assert!(matches!(
+            reopened.claim(&node, "recipient", &wide, &wide).await,
+            Err(ClaimError::Unavailable { deploy_id: Some(id), .. }) if id == saved.deploy_id
+        ));
         node.unavailable.store(false, Ordering::SeqCst);
         assert!(matches!(
             reopened
@@ -810,6 +844,23 @@ mod tests {
         assert_eq!(fs::read(journal_path).unwrap(), saved_bytes);
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
         assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn corrupt_journal_id_is_never_attributed_to_a_claim() {
+        let directory = Directory::new();
+        let store = directory.store("network").await;
+        let node = FakeNode::new();
+        let path = store.directory.join("recipient.json");
+        let journal = br#"{"amount":"10","deploy_id":"unverified","signed":[1]}"#;
+        fs::write(&path, journal).unwrap();
+        assert!(matches!(
+            store.claim(&node, "recipient", &amount(), &amount()).await,
+            Err(ClaimError::Unavailable { error, deploy_id: None })
+                if error.to_string() == "Corrupt claim journal"
+        ));
+        assert!(node.sent.lock().unwrap().is_empty());
+        assert_eq!(fs::read(path).unwrap(), journal);
     }
 
     #[tokio::test]
@@ -1184,8 +1235,8 @@ mod tests {
             .await;
         assert!(matches!(
             replacement,
-            Err(ClaimError::Unavailable(ref error))
-                if error.to_string() == "Injected claim directory sync failure"
+            Err(ClaimError::Unavailable { error, deploy_id: Some(id) })
+                if id == "deploy2" && error.to_string() == "Injected claim directory sync failure"
         ));
         assert_eq!(*node.sent.lock().unwrap(), vec![vec![1]]);
 
@@ -1355,7 +1406,10 @@ mod tests {
                 store
                     .claim(node.as_ref(), address, &amount(), &amount())
                     .await,
-                Err(ClaimError::Unavailable(_))
+                Err(ClaimError::Unavailable {
+                    deploy_id: None,
+                    ..
+                })
             ));
         }
         assert!(matches!(
@@ -1418,8 +1472,8 @@ mod tests {
         let first = store.claim(&node, "recipient", &value, &value).await;
         assert!(matches!(
             first,
-            Err(ClaimError::Unavailable(ref error))
-                if error.to_string().contains("Injected claim directory sync failure")
+            Err(ClaimError::Unavailable { error, deploy_id: Some(id) })
+                if id == "deploy1" && error.to_string().contains("Injected claim directory sync failure")
         ));
         assert!(node.sent.lock().unwrap().is_empty());
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);
@@ -1437,8 +1491,8 @@ mod tests {
         let retry = store.claim(&node, "recipient", &value, &value).await;
         assert!(matches!(
             retry,
-            Err(ClaimError::Unavailable(ref error))
-                if error.to_string().contains("Injected claim directory sync failure")
+            Err(ClaimError::Unavailable { error, deploy_id: Some(id) })
+                if id == "deploy1" && error.to_string().contains("Injected claim directory sync failure")
         ));
         assert!(node.sent.lock().unwrap().is_empty());
         assert_eq!(node.prepared.load(Ordering::SeqCst), 1);

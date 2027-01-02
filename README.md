@@ -46,6 +46,7 @@ The ASI Chain Faucet consists of two main components working together to provide
 
 ## Key Features
 
+- **Claim verification** - The Faucet requires AWS WAF CAPTCHA for transfers and retries. Balance and deploy status checks remain available without CAPTCHA.
 - **Token Distribution** - Send a configured amount of test ASI tokens to valid testnet addresses
 - **Balance Validation** - Requires the recipient's pre-claim balance to be strictly below the eligibility ceiling
 - **Transaction Tracking** - Monitor the status of token transfers using deploy IDs
@@ -73,6 +74,11 @@ The ASI Chain Faucet consists of two main components working together to provide
 - npm 9.x or higher
 
 ### Running the Backend
+
+For new installations and upgrades, complete the [WAF claim verification setup](server/CONFIGURATION.md#claim-verification)
+before accepting transfers. The default local setup supports reads only.
+Claims require an HTTPS site, a CAPTCHA rule on the transfer route, a trusted
+proxy and a private `FAUCET_WAF_CAPTCHA_SECRET` shared by WAF and the backend.
 
 The backend uses the [Rust client v0.3.3](https://github.com/F1R3FLY-io/rust-client/releases/tag/v0.3.3) library
 with CLI features disabled. [Cargo.toml](server/Cargo.toml) pins the release commit
@@ -160,7 +166,10 @@ npm ci
 
 # Configure environment
 # Create .env file with:
-# VITE_BASE_URL=http://localhost:40470  # Default is http://localhost:3001 if not set
+# VITE_BASE_URL=http://localhost:40470  # Local reads. Defaults to http://localhost:3001.
+# For claims, point VITE_BASE_URL at the WAF-protected API.
+# VITE_JSAPI_URL=<AWS WAF CAPTCHA script URL>
+# VITE_CAPTCHA_TOKEN=<public CAPTCHA API key for the website domain>
 # VITE_USER_GUIDE_URL=https://docs.asichain.io/faucet/usage  # User guide link opened from the help icon
 # Amount precision and eligibility come from the backend's GET /config endpoint.
 # VITE_MAX_POLLS_MINUTES_COUNT=15  # How long the UI polls transfer status before giving up, in minutes (default is 15)
@@ -185,7 +194,9 @@ A container environment variable overrides that default without rebuilding the
 image, so the backend can listen on any host and port:
 
 ```bash
-docker build -t asi-chain-faucet-web web
+# Export VITE_JSAPI_URL and VITE_CAPTCHA_TOKEN before building for claims.
+docker build --build-arg VITE_JSAPI_URL --build-arg VITE_CAPTCHA_TOKEN \
+  -t asi-chain-faucet-web web
 docker run --rm -p 3000:80 \
   --add-host=host.docker.internal:host-gateway \
   -e FAUCET_API_ORIGIN=http://host.docker.internal:5055 \
@@ -214,6 +225,8 @@ The frontend is then available at `http://localhost:3000` (or `WEB_PORT`).
 `web/tests/nginx-proxy-smoke.sh` builds the stack through Compose, serves a stub
 `/config` response on a non-default port, configures the upstream with a
 trailing slash and verifies that `/api/config` reaches it through Nginx.
+It also checks the public CAPTCHA build settings and forwards simulated
+verified and unverified `/api/transfer` requests to the stub.
 
 ---
 
@@ -397,7 +410,7 @@ The **Faucet tests** workflow runs for pull requests targeting `dev` or `main`,
 pushes to either branch, and manual runs. It checks backend formatting and runs
 `cargo test --locked --all-targets` with the toolchain in
 `server/rust-toolchain.toml` and the committed Cargo git dependency.
-**Faucet frontend tests** runs the amount tests, TypeScript/Vite build and lint
+**Faucet frontend tests** runs the amount and CAPTCHA tests, TypeScript/Vite build and lint
 with Node.js 24, plus the Nginx proxy smoke test. On the same branches it runs
 when files in `web/`, its own workflow or a frontend deployment workflow change.
 Both test workflows also support manual runs.
@@ -408,7 +421,7 @@ To run the same checks locally after installing the prerequisites:
 
 ```bash
 (cd server && cargo fmt --all -- --check && cargo test --locked --all-targets)
-(cd web && npm ci --no-audit --no-fund && npm run test:amounts && npm run build && npm run lint)
+(cd web && npm ci --no-audit --no-fund && npm test && npm run build && npm run lint)
 (cd web && ./tests/nginx-proxy-smoke.sh)  # requires Docker with Compose
 ```
 
